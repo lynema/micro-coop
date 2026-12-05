@@ -45,6 +45,25 @@ class ConfigTests(unittest.TestCase):
         cfg["password"] = ""
         self.assertEqual(cc.check_config(cfg), [])
 
+    def test_quoted_coordinates_still_work(self):
+        # the old code only used them in a URL, so "40.74" in the file worked; keep it working
+        cfg = good_config()
+        cfg["latitude"], cfg["longitude"] = "40.741895", " -73.989308 "
+        self.assertEqual(cc.check_config(cfg), [])
+        self.assertEqual((cfg["latitude"], cfg["longitude"]), ("40.741895", " -73.989308 "))
+
+    def test_out_of_range_or_non_numeric_text_rejected(self):
+        for bad in ("north", "", "91", "nan", "1e999"):
+            cfg = good_config()
+            cfg["latitude"] = bad
+            self.assertEqual(len(cc.check_config(cfg)), 1)
+            self.assertEqual(cfg["latitude"], None)
+
+    def test_ssid_length_is_in_bytes(self):
+        cfg = good_config()
+        cfg["ssid"] = "é" * 17          # 34 bytes
+        self.assertEqual(len(cc.check_config(cfg)), 1)
+
     def test_bool_is_not_a_number(self):
         cfg = good_config()
         cfg["latitude"] = True

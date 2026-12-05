@@ -47,6 +47,19 @@ def _is_num(v):
     return isinstance(v, (int, float)) and not isinstance(v, bool)
 
 
+def _as_number(v):
+    """A number, or text such as "40.74" (the coordinates only ever went into a URL, so quoted
+    values worked before). Returns None if v is neither. The stored value is not changed."""
+    if _is_num(v):
+        return v
+    if isinstance(v, str):
+        try:
+            return float(v)
+        except ValueError:
+            return None
+    return None
+
+
 def read_json(path):
     """Return (dict, None), or (None, message) if the file cannot be used."""
     try:
@@ -66,13 +79,14 @@ def check_config(cfg, name="config.json"):
     warnings = []
     for key, lo, hi in (("latitude", -90, 90), ("longitude", -180, 180)):
         v = cfg.get(key)
-        if not (_is_num(v) and lo <= v <= hi):
+        n = _as_number(v)
+        if not (n is not None and lo <= n <= hi):
             warnings.append(f"{name}: {key} must be a number from {lo} to {hi}, got {repr(v)}. "
                             "Sunrise/sunset will not be fetched")
             cfg[key] = None
     ssid = cfg.get("ssid")
-    if not (isinstance(ssid, str) and 0 < len(ssid) <= 32):
-        warnings.append(f"{name}: ssid must be a text value of 1 to 32 characters, got {repr(ssid)}. "
+    if not (isinstance(ssid, str) and 0 < len(ssid.encode()) <= 32):
+        warnings.append(f"{name}: ssid must be text of 1 to 32 bytes, got {repr(ssid)}. "
                         "Running offline")
         cfg["ssid"] = ""
     password = cfg.get("password")
