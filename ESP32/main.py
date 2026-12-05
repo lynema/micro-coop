@@ -442,6 +442,10 @@ async def auto_temp_check(temp_relay):
     global temp_ds
     if temp_ds:
         current_temp = temp_ds.read_fahrenheit()
+        if current_temp is None:
+            # DS18B20 read failed (CRC error); skip this cycle and keep relay state
+            log(f"[WARN] Temp read returned None (heat relay on: {temp_relay.is_on()})")
+            return
         #turn this back off if the temp is a few degrees over the toggle temp
         if temp_relay.is_on() and motor_config["heat_toggle_temp"] + 5 < current_temp:
             temp_relay.off()
@@ -501,7 +505,7 @@ async def main():
             log(f"[INFO] Connected to Wi-Fi: {ip}")
             print(f"[INFO] Connected to Wi-Fi: {ip}")
             sync_time()
-            await manage_cache(time.localtime(), LAT, LNG, log)
+            await manage_cache(time.localtime(), LAT, LNG, log, wdt.feed)
 
         else:
             log(f"[WARN] Wi-Fi connection failed. Running in offline mode. {wlan.status()}")
@@ -538,7 +542,7 @@ async def main():
             if ip:
                 tasks.extend([
                 task_time_sync(now),
-                manage_cache(now, LAT, LNG, log),
+                manage_cache(now, LAT, LNG, log, wdt.feed),
                 check_serve_health(ip)])
             
             await asyncio.gather(*tasks)
