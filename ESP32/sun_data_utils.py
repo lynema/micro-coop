@@ -51,18 +51,38 @@ def build_month_cache(year, month, lat, lng, log, feed=None):
         sys.print_exception(e)
         return False
 
-def load_sun_data():
+_last_load_error = None
+
+def load_sun_data(log=None):
+    """This month's cache, or {} on any problem. With log, a new problem is logged once."""
+    global _last_load_error
+    fname = None
     try:
         now = time.localtime()
         fname = f"{CACHE_DIR}/{now[0]:04d}-{now[1]:02d}.json"
         with open(fname) as f:
-            return json.loads(f.read())
+            data = json.loads(f.read())
+        _last_load_error = None
+        return data
     except Exception as e:
-        print (e)
+        print(e)
+        msg = f"{type(e).__name__}: {e}"
+        if isinstance(e, ValueError) and fname:
+            # Corrupt file: delete it so manage_cache rebuilds it (it only builds missing files)
+            try:
+                os.remove(fname)
+                msg += " (corrupt cache file deleted, will be rebuilt)"
+            except OSError:
+                pass
+        if log and msg != _last_load_error:
+            log(f"[ERROR] Sun data load failed for {fname}: {msg}")
+        _last_load_error = msg
         return {}
 
 async def manage_cache(now, lat, lng, log, feed=None):
     global _next_build_ms
+    if lat is None or lng is None:
+        return  # config.json has no usable coordinates; config_check already warned at boot
     current_year = now[0]
     current_month = now[1]
     

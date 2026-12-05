@@ -125,6 +125,8 @@ class MotorController:
                 log(f"Retrying State: {self.door_state} Retries: {retries}")
 
             self.motor_stop()
+            if self.door_state != action:
+                log(f"[ERROR] Door {action} failed after {retries} attempts, state: {self.door_state}")
         finally:
             self.last_higest_average_mv = higest_average_mv
             self.motor_busy = False

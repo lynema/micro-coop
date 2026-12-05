@@ -9,6 +9,7 @@ import sys
 import esp32
 import gc
 import web_ui
+import config_check
 
 from ds3231_gen import *
 from motor_controller import MotorController
@@ -47,13 +48,16 @@ def log(msg):
 
 CONFIG_FILE = "config.json"
 MOTOR_CONFIG_FILE = "motor_config.json"
-def load_config(file):
-    with open(file) as f:
-        cfg = json.load(f)
-    return cfg
-
-config = load_config(CONFIG_FILE)
-motor_config = load_config(MOTOR_CONFIG_FILE)
+config, _config_warnings = config_check.load_config(CONFIG_FILE)
+motor_config, _motor_warnings, _motor_errors = config_check.load_motor_config(MOTOR_CONFIG_FILE)
+for _p in _config_warnings + _motor_warnings:
+    log(f"[WARN] {_p}")
+if _motor_errors:
+    for _p in _motor_errors:
+        log(f"[ERROR] {_p}")
+    config_check.save_report(_motor_errors)  # also written to config_error.txt
+    raise ValueError("motor_config.json is not usable: " + "; ".join(_motor_errors))
+config_check.clear_report()
 LAT, LNG = config["latitude"], config["longitude"]
 SSID, PASSWORD = config["ssid"], config["password"]
 
@@ -85,6 +89,7 @@ try:
     
 except ValueError as e:
     print("Configuration error:", e)
+    log(f"[ERROR] Configuration error: {e}")
     
 #t-picoc3 i2c = I2C(0, sda=Pin(24), scl=Pin(21))
 #i2c = I2C(0, sda=Pin(i2c_pins["sda"], Pin.OUT), scl=Pin(i2c_pins["sdc"], Pin.OUT), freq=10000) 
@@ -189,7 +194,40 @@ def restore_time_from_ds3231():
     log("[INFO] System time restored from DS3231")
     
 def run_motor_thread(action):
-    motor_controller.safe_move(action, log)
+    try:
+        motor_controller.safe_move(action, log)
+    except Exception as e:
+        # safe_move only stops the motor on its normal exit paths, so stop it here
+        motor_controller.motor_stop()
+        motor_controller.door_state = "stopped"  # lets the next auto check try again
+        log(f"[ERROR] Motor {action} failed, motor stopped: {type(e).__name__}: {e}")
+        sys.print_exception(e)
+
+RESET_FILE = "last_reset.txt"
+
+def reset_device(reason):
+    """Save the reason and recent log lines (the RAM log is lost on reset), then reset."""
+    log(f"[WARN] Resetting: {reason}")
+    try:
+        with open(RESET_FILE, "w") as f:
+            f.write("\n".join(log_buffer[-12:]))
+    except Exception as e:
+        print(f"could not save reset reason: {e}")
+    machine.reset()
+
+def log_previous_reset():
+    """At startup, put the lines saved by reset_device back into the log, once."""
+    try:
+        with open(RESET_FILE) as f:
+            saved = f.read()
+        os.remove(RESET_FILE)
+        log("[BOOT] Log saved before the last reset:")
+        for line in saved.split("\n"):
+            log_buffer.append("    " + line)
+    except OSError:
+        pass  # no saved reset reason (power-up, watchdog, or crash)
+    except Exception as e:
+        log(f"[ERROR] Could not read {RESET_FILE}: {e}")
 
 # --- UART Interface ---
 def send_uart(line, retry_count=0, log_response=True):
@@ -300,9 +338,13 @@ def build_page_state():
         "recent_action_flag": recent_action_flag,
     }
 
-# Read the favicon once at startup
-with open("favicon.ico", "rb") as f:
-    favicon_data = f.read()
+# Read the favicon once at startup. It is cosmetic, so a missing file must not stop the controller.
+try:
+    with open("favicon.ico", "rb") as f:
+        favicon_data = f.read()
+except Exception as e:
+    favicon_data = b""
+    log(f"[ERROR] favicon.ico not loaded: {e}")
 
 class WebHandlers:
     """Hardware-side callbacks used by web_ui.serve / web_ui.handle_request."""
@@ -328,7 +370,7 @@ class WebHandlers:
         elif name == "toggle_light":
             light.toggle()
         elif name == "reset":
-            machine.reset()
+            reset_device("reset button on the web page")
 
     def update_settings(self, settings):
         for key, val in settings.items():
@@ -361,8 +403,7 @@ def serve_health_check(ip):
 async def check_serve_health(ip):
     if ip:
         if not serve_health_check(ip):
-            log("log Website is down. Restarting...")
-            machine.reset()
+            reset_device("web server is not answering /ping")
     
 _no_sun_data_logged = None  # (month, mday) of the last "no sun data" log, so it logs once a day
 
@@ -448,16 +489,54 @@ async def auto_light_check(now, light_relay, sun_data):
             light_relay.off()
             log(f"[INFO] Turning light off")
         
+RESET_CAUSES = {1: "power-on", 2: "hard reset", 3: "watchdog", 4: "deep sleep wake", 5: "soft reset"}
+NTP_RETRY_MS = 10 * 60 * 1000
+_next_ntp_try_ms = None
+
 async def task_time_sync(now):
+    global _next_ntp_try_ms
     if now[3] > 3:
-        if LAST_NTP_SYNC_MDAY < now[2]:
-          log(f"[INFO] Attempting scheduled time sync for mday {now[2]}")
-          sync_time()
+        # != not <: with <, a last sync on the 31st blocked every sync until the next month ended
+        if LAST_NTP_SYNC_MDAY != now[2]:
+            if _next_ntp_try_ms is not None and time.ticks_diff(time.ticks_ms(), _next_ntp_try_ms) < 0:
+                return  # a recent attempt failed, wait before blocking on NTP again
+            log(f"[INFO] Attempting scheduled time sync for mday {now[2]}")
+            if sync_time():
+                _next_ntp_try_ms = None
+            else:
+                _next_ntp_try_ms = time.ticks_add(time.ticks_ms(), NTP_RETRY_MS)
+
+# One failing check must not stop the others, so each runs inside run_check.
+# The same error repeats every loop, so it is logged once, then at most every 10 minutes.
+_check_errors = {}  # name -> [message, last_logged_ms, suppressed_count]
+
+async def run_check(name, coro):
+    try:
+        await coro
+    except MemoryError:
+        raise  # the main loop resets the device for this
+    except Exception as e:
+        msg = f"{type(e).__name__}: {e}"
+        now_ms = time.ticks_ms()
+        seen = _check_errors.get(name)
+        if seen is None or seen[0] != msg or time.ticks_diff(now_ms, seen[1]) > 600000:
+            extra = f" (repeated {seen[2]}x since last log)" if seen and seen[0] == msg and seen[2] else ""
+            _check_errors[name] = [msg, now_ms, 0]
+            log(f"[ERROR] {name}: {msg}{extra}")
+            sys.print_exception(e)
+        else:
+            seen[2] += 1
           
 async def main():
     print(f"Startup, last reset cause: {machine.reset_cause()}")
     wdt.feed()
-    if rtc_ds: restore_time_from_ds3231()
+    if rtc_ds:
+        try:
+            restore_time_from_ds3231()
+        except Exception as e:
+            log(f"[ERROR] Could not restore time from DS3231: {type(e).__name__}: {e}")
+    log(f"[BOOT] Reset cause: {RESET_CAUSES.get(machine.reset_cause(), machine.reset_cause())}")
+    log_previous_reset()
     np.show_color((255,0,0))
     ip = None
     wlan = network.WLAN(network.STA_IF)
@@ -494,28 +573,31 @@ async def main():
             wdt.feed()
             #await update_status()
             now = time.localtime()
-            sun_data = load_sun_data()
+            sun_data = load_sun_data(log)
 
             tasks = [
-                auto_door_check(now, sun_data),
-                auto_temp_check(heat),
-                auto_light_check(now, light,sun_data)
+                run_check("auto_door_check", auto_door_check(now, sun_data)),
+                run_check("auto_temp_check", auto_temp_check(heat)),
+                run_check("auto_light_check", auto_light_check(now, light, sun_data))
                 ]
             if ip:
                 tasks.extend([
-                task_time_sync(now),
-                manage_cache(now, LAT, LNG, log, wdt.feed),
-                check_serve_health(ip)])
+                run_check("task_time_sync", task_time_sync(now)),
+                run_check("manage_cache", manage_cache(now, LAT, LNG, log, wdt.feed)),
+                run_check("check_serve_health", check_serve_health(ip))])
             
             await asyncio.gather(*tasks)
-            ip = connect_wifi(wlan)
+            new_ip = connect_wifi(wlan)
+            if new_ip != ip:
+                log(f"[INFO] Wi-Fi connected: {new_ip}" if new_ip else "[WARN] Wi-Fi connection lost")
+            ip = new_ip
             await asyncio.sleep(7)
         
 
         except MemoryError:
-            machine.reset()
+            reset_device(f"MemoryError, free mem {gc.mem_free()} bytes")
         except Exception as e:
-            log(f"[ERROR] Unexpected: {e}")
+            log(f"[ERROR] Unexpected: {type(e).__name__}: {e}")
             print(f"[ERROR] Unexpected: {e}")
             sys.print_exception(e)
             await asyncio.sleep(7)

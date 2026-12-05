@@ -187,9 +187,17 @@ def serve(handlers, log, port=80):
         while True:
             cl, addr = s.accept()
             try:
+                cl.settimeout(5)  # a client that connects and sends nothing must not hang the server
                 req = cl.recv(1024).decode()
                 for chunk in handle_request(req, handlers):
                     cl.sendall(chunk)
+            except Exception as e:
+                # one bad request (sensor glitch while building the page, bad client) must not stop the server
+                log(f"[ERROR] Web request failed: {type(e).__name__}: {e}")
+                try:
+                    cl.sendall("HTTP/1.0 500 Internal Server Error\r\n\r\nError, see log")
+                except Exception:
+                    pass
             finally:
                 cl.close()
     except Exception as e:
