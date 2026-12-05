@@ -48,7 +48,7 @@ def parse_time(time_str):
     return total_seconds
 
   except (ValueError, IndexError) as e:
-    log(f"parsing {time_str} {e}")
+    print(f"parsing {time_str} {e}")  # was log(), which isn't defined in this module
     return None
 
 def today_times(sun_data):

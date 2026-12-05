@@ -56,7 +56,24 @@ def auto_check(
     return (CLOSE_STATE, FAILSAFE_NIGHTTIME_MSG)
 
 
+def close_start_sec(padded_sunset_sec, FAILSAFE, MAX_OPEN_TO_CLOSED):
+    """Second of the day when the close window opens (same rule as auto_check).
+
+    padded_sunset_sec is sunset plus the sunset supplement, as passed to auto_check.
+    """
+    effective_close = min(padded_sunset_sec, MAX_OPEN_TO_CLOSED) if FAILSAFE else padded_sunset_sec
+    return effective_close + 600
+
+
 if __name__ == "__main__":
+
+    # close_start_sec must agree with auto_check's close window
+    for _failsafe in (False, True):
+        _t = close_start_sec(10000, _failsafe, 20000)
+        assert auto_check(_t, 0, 10000, _failsafe, 0, 20000) == ("close", "Closing door")
+        assert auto_check(_t - 1, 0, 10000, False, 0, 20000) is None
+    assert close_start_sec(30000, True, 20000) == 20600   # failsafe caps late sunsets
+    assert close_start_sec(30000, False, 20000) == 30600
 
     # now_sec,sunrise_sec,sunset_sec,
     # FAILSAFE,MAX_CLOSED_TO_OPEN,MAX_OPEN_TO_CLOSED
