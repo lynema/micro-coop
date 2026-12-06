@@ -20,7 +20,8 @@ CACHE_DIR = "sun_cache"
 LOOKAHEAD_MONTHS = 12          # current month plus the 11 after it
 RETRY_DELAY_MS = 30 * 60 * 1000  # wait after a failed month download before trying again
 DAYS_PER_REQUEST = 3
-PAUSE_S = 0.3                  # between requests when a whole month is fetched in one go
+DOWNLOAD_BUDGET_MS = 3000      # how long one main-loop pass may keep downloading before the checks run again
+PAUSE_S = 0.2                  # between requests, to be gentle on the API
 REQUEST_TIMEOUT_S = 10         # used only if the HTTP library accepts a timeout
 _next_build_ms = None
 _partial = None                # month being downloaded: {"year", "month", "days", "next"}
@@ -156,10 +157,27 @@ def build_month_cache(year, month, lat, lng, log, feed=None):
         time.sleep(PAUSE_S)
 
 
+def _now_ms():
+    return time.ticks_ms()  # its own function so the tests can give it a pretend clock
+
+
+def _next_due(now):
+    """(year, month) of the first month in the lookahead window whose file is missing or is for an
+    earlier year, or None when everything is stored."""
+    have = _cache_files()
+    for i in range(LOOKAHEAD_MONTHS):
+        month = (now[1] - 1 + i) % 12 + 1
+        year = now[0] + (now[1] - 1 + i) // 12
+        if not (have.get(month) and have[month][0] >= year):
+            return year, month
+    return None
+
+
 async def manage_cache(now, lat, lng, log, feed=None):
-    """Make at most ONE web request per call, towards the first month in the lookahead window
-    whose file is missing or is for an earlier year. A month takes 10 or 11 calls, so the other
-    checks keep running in between. After a failed request, wait RETRY_DELAY_MS, then resume."""
+    """Download towards the first month that is missing or for an earlier year. Requests follow
+    each other for up to DOWNLOAD_BUDGET_MS, then this returns so the main loop can run its door,
+    light and temperature checks; a failed request stops it at once and waits RETRY_DELAY_MS.
+    (Before, it made one request per call, which took about 100 s a month on the board.)"""
     global _next_build_ms
     if lat is None or lng is None:
         return  # config.json has no usable coordinates; config_check already warned at boot
@@ -167,21 +185,22 @@ async def manage_cache(now, lat, lng, log, feed=None):
         os.mkdir(CACHE_DIR)
     except OSError:
         pass  # already there
-    _remove_superseded()  # also cleans up if a reset interrupted the clean-up after a download
-    have = _cache_files()
-    for i in range(LOOKAHEAD_MONTHS):
-        month = (now[1] - 1 + i) % 12 + 1
-        year = now[0] + (now[1] - 1 + i) // 12
-        if have.get(month) and have[month][0] >= year:
-            continue  # this month is already stored for this year (or later)
+    started = _now_ms()
+    while True:
+        _remove_superseded()  # also cleans up if a reset interrupted the clean-up after a download
+        due = _next_due(now)
+        if due is None:
+            return
         if _next_build_ms is not None and time.ticks_diff(time.ticks_ms(), _next_build_ms) < 0:
-            break  # recent failure, back off
-        result = build_month_step(year, month, lat, lng, log, feed)
+            return  # recent failure, back off
+        result = build_month_step(due[0], due[1], lat, lng, log, feed)
         if result == "failed":
             _next_build_ms = time.ticks_add(time.ticks_ms(), RETRY_DELAY_MS)
-        else:
-            _next_build_ms = None
-        break  # one request per call
+            return
+        _next_build_ms = None
+        if time.ticks_diff(_now_ms(), started) >= DOWNLOAD_BUDGET_MS:
+            return  # time is up: back to the checks, carry on next pass
+        time.sleep(PAUSE_S)  # be gentle on the API between requests
 
 
 # --- today's times ---------------------------------------------------------------------------

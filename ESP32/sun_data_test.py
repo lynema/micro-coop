@@ -239,6 +239,9 @@ class CacheTests(unittest.TestCase):
         self.assertEqual(got["source"], "cache 2026")
 
 
+REAL_NOW_MS = sd._now_ms
+
+
 class ManageCacheTests(unittest.TestCase):
     def setUp(self):
         clean_dir()
@@ -247,6 +250,8 @@ class ManageCacheTests(unittest.TestCase):
         sd.urequests = self.fake
         sd._timeout_ok = True
         sd.PAUSE_S = 0
+        sd.DOWNLOAD_BUDGET_MS = 0            # most tests below: exactly one request per call
+        sd._now_ms = REAL_NOW_MS
 
     def call(self, now):
         run(sd.manage_cache(now, LAT, LNG, self.logs.append))
@@ -388,6 +393,70 @@ class ManageCacheTests(unittest.TestCase):
     def test_no_coordinates_no_requests(self):
         run(sd.manage_cache((2026, 12, 5, 0, 0, 0, 0, 0), None, None, self.logs.append))
         self.assertEqual(self.fake.urls, [])
+
+    def pretend_clock(self, ms_per_request):
+        """A clock that moves only when a request is made, so the time budget can be tested exactly."""
+        clock = [1000]
+        sd._now_ms = lambda: clock[0]
+
+        class Timed(FakeRequests):
+            def get(self, url):
+                clock[0] += ms_per_request
+                return FakeRequests.get(self, url)
+
+        self.fake = Timed()
+        sd.urequests = self.fake
+        return clock
+
+    def test_requests_follow_each_other_until_the_time_budget_is_used(self):
+        self.pretend_clock(700)
+        sd.DOWNLOAD_BUDGET_MS = 3000
+        now = (2026, 12, 5, 0, 0, 0, 0, 0)
+        self.call(now)
+        self.assertEqual(len(self.fake.urls), 5)         # 700 ms each: stops once 3000 ms have passed (3500)
+        self.call(now)
+        self.assertEqual(len(self.fake.urls), 10)
+        self.call(now)                                    # the 11th request finishes December, then time is up
+        self.assertEqual(self.names()[:1], ["12-2026.json"])
+
+    def test_slow_requests_end_the_pass_early(self):
+        self.pretend_clock(5000)
+        sd.DOWNLOAD_BUDGET_MS = 3000
+        self.call((2026, 12, 5, 0, 0, 0, 0, 0))
+        self.assertEqual(len(self.fake.urls), 1)          # one 5 s request already used the whole budget
+
+    def test_a_failure_ends_the_pass_at_once_and_backs_off(self):
+        self.pretend_clock(100)
+        sd.DOWNLOAD_BUDGET_MS = 3000
+        self.fake.fail = True
+        now = (2026, 12, 5, 0, 0, 0, 0, 0)
+        self.call(now)
+        self.assertEqual(len(self.fake.urls), 1)          # not 30 retries
+        self.assertTrue(any("failed" in l for l in self.logs))
+        self.call(now)
+        self.assertEqual(len(self.fake.urls), 1)          # still backing off
+
+    def test_with_time_to_spare_it_goes_on_to_the_next_month(self):
+        self.pretend_clock(10)
+        sd.DOWNLOAD_BUDGET_MS = 10 ** 9
+        self.call((2026, 12, 5, 0, 0, 0, 0, 0))
+        self.assertEqual(len(self.names()), 12)           # the whole year in one pass
+        self.assertEqual(len(self.fake.urls), 127)
+
+    def test_a_realistic_board_fills_the_year_in_a_few_minutes_of_passes(self):
+        # about 0.35 s per request + 0.2 s pause, 3 s budget, passes about 12 s apart (7 s sleep + checks)
+        clock = self.pretend_clock(550)                   # request plus the pause, as one step
+        sd.DOWNLOAD_BUDGET_MS = 3000
+        passes = 0
+        while True:
+            before = len(self.fake.urls)
+            self.call((2026, 12, 5, 0, 0, 0, 0, 0))
+            if len(self.fake.urls) == before:
+                break
+            passes += 1
+            self.assertTrue(passes < 100)
+        self.assertEqual(len(self.names()), 12)
+        self.assertTrue(passes <= 25, passes)             # was about 127 passes (20 minutes) before
 
     def test_timeout_is_passed_when_the_library_supports_it(self):
         seen = []
