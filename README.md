@@ -45,15 +45,17 @@ From the `ESP32` folder:
 ```
 cd ESP32
 python3 door.py              # the door rules have their self-tests at the bottom of the file
+python3 status_test.py
 python3 web_ui_test.py
 python3 config_check_test.py
 python3 sun_data_test.py
 ```
-Then the same four with `micropython` instead of `python3`. Each test file ends with `OK` (`door.py` prints `All tests passed.`).
+Then the same five with `micropython` instead of `python3`. Each test file ends with `OK` (`door.py` prints `All tests passed.`).
 
 | File | What it checks |
 | --- | --- |
 | `door.py` | When the door opens and closes, including the failsafe times and the close time shown on the page |
+| `status_test.py` | The Door, Light and Heat cards at the top of the page: when the door and light change next, the heat's switching temperatures, and the wording. It checks the announced door times against the real door rules, and the light rule against the original formula |
 | `web_ui_test.py` | The web page: request parsing, every route, form fields, the page template, the rounding and N/A rules |
 | `config_check_test.py` | Validation of `config.json` and `motor_config.json`: bad JSON, pins, ranges, defaults, the optional `elevation` and `sun_download` settings |
 | `sun_data_test.py` | The sunrise/sunset calculation checked against a full year of real API data, the month-by-month cache (download one request at a time, resume after a failure, replace only when due), daylight saving shifts, and the fallback to calculation |
@@ -67,9 +69,10 @@ Things to know:
 ## Try the web page in a browser
 From the repo root:
 ```
-micropython dev/web_ui_dev.py          # then open http://localhost:8080  (optional argument: a port)
+micropython dev/web_ui_dev.py          # then open http://localhost:8080
+micropython dev/web_ui_dev.py 8080 16:20    # optional: a port, then a pretend time of day
 ```
-This runs the real `web_ui.py` with made-up hardware. The buttons change fake state and the Logs card shows what happened, so you can look at the page and try every button. Press Ctrl+C to stop it. Notes:
+This runs the real `web_ui.py` and `status.py` with made-up hardware and real New York sunrise/sunset times. The buttons change fake state and the Logs card shows what happened, so you can look at the page and try every button. The pretend time shows what the Door, Light and Heat cards say at any hour (for example `03:00`, `16:20`, `21:30`). Press Ctrl+C to stop it. Notes:
 - It needs `micropython`. The server sends text straight over its sockets, which MicroPython allows and standard Python does not.
 - The demo adds a status line to the page that the board doesn't send. Browsers refuse a page without one on any port except 80.
 - It is for your PC only. Don't upload `dev/` to the board.
@@ -77,14 +80,24 @@ This runs the real `web_ui.py` with made-up hardware. The buttons change fake st
 ## Quick checks without the board
 ```
 micropython -c "compile(open('ESP32/main.py').read(), 'main.py', 'exec')"    # syntax, as MicroPython sees it
-ruff check --select F821,F822,F823,E9 ESP32/main.py ESP32/web_ui.py ESP32/sun_data_utils.py ESP32/sun_calc.py ESP32/time_utils.py ESP32/config_check.py ESP32/door.py    # undefined names (ruff is optional)
+ruff check --select F821,F822,F823,E9 ESP32/main.py ESP32/web_ui.py ESP32/status.py ESP32/sun_data_utils.py ESP32/sun_calc.py ESP32/time_utils.py ESP32/config_check.py ESP32/door.py    # undefined names (ruff is optional)
 ```
 
 ## What a PC can't check
 `main.py` itself, the real sensors, relays, motor and watchdog, free memory on the ESP32, and the HTTPS download. After uploading, load the web page and look at `Free mem` and the Logs card. A healthy board prints nothing in the main loop after startup except events: a door move, a light switching, the daily time sync, and the month-by-month download messages.
 
 ## What goes on the board
-Upload the code that `main.py` uses: `main.py`, `web_ui.py`, `sun_data_utils.py`, `sun_calc.py`, `time_utils.py`, `config_check.py`, `door.py`, `motor_controller.py`, the drivers (`relay_controller.py`, `neo_pixel.py`, `temperature_sensor.py`, `ds18x20.py`, `onewire.py`, `ds3231_gen.py`, `current_sensor.py`, `ina219.py`), `favicon.ico`, and your own `config.json` and `motor_config.json`. Leave out the `*_test.py` files and the `dev/` folder. `config.json` holds the Wi-Fi password, so it isn't in the repo.
+Upload the code that `main.py` uses: `main.py`, `web_ui.py`, `status.py`, `sun_data_utils.py`, `sun_calc.py`, `time_utils.py`, `config_check.py`, `door.py`, `motor_controller.py`, the drivers (`relay_controller.py`, `neo_pixel.py`, `temperature_sensor.py`, `ds18x20.py`, `onewire.py`, `ds3231_gen.py`, `current_sensor.py`, `ina219.py`), `favicon.ico`, and your own `config.json` and `motor_config.json`. Leave out the `*_test.py` files and the `dev/` folder. `config.json` holds the Wi-Fi password, so it isn't in the repo.
+
+## Putting it on the board from VS Code
+`.vscode/tasks.json` has tasks that use `mpremote`, the official MicroPython tool. Run one with Ctrl+Shift+P, "Tasks: Run Task".
+- Once: `paru -S mpremote` (or `pip install mpremote`), and add yourself to the serial group (`sudo usermod -aG uucp $USER` on Arch/CachyOS, `dialout` on Debian/Ubuntu), then log out and back in. `mpremote devs` should list the board.
+- **Upload to board** (also Ctrl+Shift+B) copies the program files and restarts the board. Files that haven't changed are skipped. Don't run it while the door is moving.
+- **Upload everything (first time)** adds the drivers and the favicon.
+- **Board log (serial)** shows everything the board prints, live, including Python tracebacks that never reach the web page's Logs card. Ctrl+] leaves it. Avoid Ctrl+C and Ctrl+D there: they stop and restart the program.
+- **Reset board**, **Run tests (PC)** and **Web page demo (browser)** do what they say.
+
+Copy `config.json` and `motor_config.json` to the board once, by hand (`mpremote cp config.json :`). The tasks never copy them. After that the board owns `motor_config.json`: it is rewritten whenever you change a setting on the web page, so copying the repo's copy over it would undo those changes.
 
 # This is not yet great
 
