@@ -3,7 +3,7 @@ import network, socket, time, urequests, machine, json, os, ntptime
 from machine import UART, RTC, WDT, Timer, I2C, Pin, PWM
 import _thread
 from time_utils import is_dst, get_est_offset, parse_time, today_times
-from sun_data_utils import build_month_cache, load_sun_data, manage_cache, max_cache_age_months
+from sun_data_utils import load_sun_data, manage_cache, cached_months
 import uasyncio as asyncio
 import sys
 import esp32
@@ -19,7 +19,6 @@ from temperature_sensor import DS18B20Sensor
 from relay_controller import Relay
 from door import auto_check, close_start_sec
 
-DEBUG = True
 log_buffer = []
 MAX_LOG_LINES = 60
 FAILSAFE=True
@@ -59,6 +58,8 @@ if _motor_errors:
     raise ValueError("motor_config.json is not usable: " + "; ".join(_motor_errors))
 config_check.clear_report()
 LAT, LNG = config["latitude"], config["longitude"]
+ELEV = config["elevation"]  # metres, only used when sunrise/sunset has to be calculated
+SUN_DOWNLOAD = config["sun_download"]  # on by default; "sun_download": false in config.json turns it off
 SSID, PASSWORD = config["ssid"], config["password"]
 
 def get_pins(config, device, required_keys):
@@ -224,6 +225,7 @@ def log_previous_reset():
         log("[BOOT] Log saved before the last reset:")
         for line in saved.split("\n"):
             log_buffer.append("    " + line)
+        del log_buffer[:-MAX_LOG_LINES]  # log() only trims one line per call, so keep the cap here
     except OSError:
         pass  # no saved reset reason (power-up, watchdog, or crash)
     except Exception as e:
@@ -297,7 +299,7 @@ def build_page_state():
     date_str = f"{now[0]:04d}-{now[1]:02d}-{now[2]:02d}"
     local_time_str = f"{now[3]:02d}:{now[4]:02d}:{now[5]:02d}"
     local_time_seconds = parse_time(local_time_str + " MIL")
-    sun_data = load_sun_data()
+    sun_data = load_sun_data(None, LAT, LNG, ELEV, SUN_DOWNLOAD)
     sunrise_seconds, sunset_seconds = today_times(sun_data)
     padding_seconds = close_seconds = None  # shown as N/A when there is no sun data for today
     if sunrise_seconds is not None and sunset_seconds is not None:
@@ -322,7 +324,8 @@ def build_page_state():
         "move_timeout_close_ms": motor_config.get("move_timeout_close_ms", "N/A"),
         "sun_seconds": motor_config.get("sun_seconds", "N/A"),
         "heat_toggle_temp": motor_config.get("heat_toggle_temp", "N/A"),
-        "max_cache_age": max_cache_age_months(now[0], now[1]),
+        "cached_months": cached_months(),
+        "sun_source": sun_data.get(date_str, {}).get("source", "none"),
         "current_current": current_current,
         "heat_status": "ON" if heat.is_on() else "OFF",
         "light_status": "ON" if light.is_on() else "OFF",
@@ -546,7 +549,8 @@ async def main():
             log(f"[INFO] Connected to Wi-Fi: {ip}")
             print(f"[INFO] Connected to Wi-Fi: {ip}")
             sync_time()
-            await manage_cache(time.localtime(), LAT, LNG, log, wdt.feed)
+            # no cache download here: it runs in the main loop, after the door/temp/light checks,
+            # so a slow or stuck download can never delay the first checks after a reset
 
         else:
             log(f"[WARN] Wi-Fi connection failed. Running in offline mode. {wlan.status()}")
@@ -557,23 +561,14 @@ async def main():
         sys.print_exception(e)
 
     time.sleep(5)
-    if DEBUG:
-        try:
-            if rtc_ds: print(f"rtc_ds {rtc_ds.temperature()}")
-            if current_sensor: print(f"current_sensor {current_sensor.get_current_ma()}")
-            if temp_ds: print(f"temp_ds: {temp_ds.read_fahrenheit()}")
-        except Exception as e:
-            log(f"[ERROR] Debug Sensor: {e}")
-            print(f"[ERROR] Debug Sensor: {e}")
-            sys.print_exception(e)
-
     while True:
         np.random_color()
         try:
             wdt.feed()
+            gc.collect()  # once per pass: keeps the heap compact so the page and HTTPS requests find big free blocks
             #await update_status()
             now = time.localtime()
-            sun_data = load_sun_data(log)
+            sun_data = load_sun_data(log, LAT, LNG, ELEV, SUN_DOWNLOAD)
 
             tasks = [
                 run_check("auto_door_check", auto_door_check(now, sun_data)),
@@ -581,10 +576,10 @@ async def main():
                 run_check("auto_light_check", auto_light_check(now, light, sun_data))
                 ]
             if ip:
-                tasks.extend([
-                run_check("task_time_sync", task_time_sync(now)),
-                run_check("manage_cache", manage_cache(now, LAT, LNG, log, wdt.feed)),
-                run_check("check_serve_health", check_serve_health(ip))])
+                tasks.append(run_check("task_time_sync", task_time_sync(now)))
+                if SUN_DOWNLOAD:
+                    tasks.append(run_check("manage_cache", manage_cache(now, LAT, LNG, log, wdt.feed)))
+                tasks.append(run_check("check_serve_health", check_serve_health(ip)))
             
             await asyncio.gather(*tasks)
             new_ip = connect_wifi(wlan)

@@ -27,13 +27,17 @@ class ConfigTests(unittest.TestCase):
     def test_good_config_has_no_warnings(self):
         cfg = good_config()
         self.assertEqual(cc.check_config(cfg), [])
-        self.assertEqual(cfg, good_config())
+        expected = good_config()
+        expected["elevation"] = 0  # optional settings, filled in with their defaults
+        expected["sun_download"] = True
+        self.assertEqual(cfg, expected)
 
     def test_bad_values_become_offline_defaults(self):
         cfg = {"latitude": 123, "longitude": "x", "ssid": "", "password": 5}
         warnings = cc.check_config(cfg)
         self.assertEqual(len(warnings), 4)
-        self.assertEqual(cfg, {"latitude": None, "longitude": None, "ssid": "", "password": ""})
+        self.assertEqual(cfg, {"latitude": None, "longitude": None, "ssid": "", "password": "", "elevation": 0,
+                               "sun_download": True})
 
     def test_missing_keys_warn(self):
         cfg = {}
@@ -64,6 +68,35 @@ class ConfigTests(unittest.TestCase):
         cfg["ssid"] = "é" * 17          # 34 bytes
         self.assertEqual(len(cc.check_config(cfg)), 1)
 
+    def test_sun_download_is_on_by_default_and_can_be_switched_off(self):
+        cfg = good_config()
+        self.assertEqual(cc.check_config(cfg), [])
+        self.assertEqual(cfg["sun_download"], True)        # on unless config.json says false
+        cfg["sun_download"] = False
+        self.assertEqual(cc.check_config(cfg), [])
+        self.assertEqual(cfg["sun_download"], False)
+        for bad in ("yes", 1, 0, None, "false"):
+            cfg["sun_download"] = bad
+            warnings = cc.check_config(cfg)
+            self.assertEqual(len(warnings), 1)
+            self.assertTrue("sun_download" in warnings[0])
+            self.assertEqual(cfg["sun_download"], True)    # not a real true/false: the default applies
+
+    def test_elevation_is_optional_and_checked(self):
+        cfg = good_config()
+        self.assertEqual(cc.check_config(cfg), [])
+        self.assertEqual(cfg["elevation"], 0)
+        cfg["elevation"] = 42
+        self.assertEqual(cc.check_config(cfg), [])
+        self.assertEqual(cfg["elevation"], 42)
+        cfg["elevation"] = "42"           # numeric text is fine, as for the coordinates
+        self.assertEqual(cc.check_config(cfg), [])
+        for bad in ("high", 99999, None, True):
+            cfg["elevation"] = bad
+            self.assertEqual(len(cc.check_config(cfg)), 1)
+            self.assertEqual(cfg["elevation"], 0)
+
+
     def test_bool_is_not_a_number(self):
         cfg = good_config()
         cfg["latitude"] = True
@@ -88,7 +121,7 @@ class MotorTests(unittest.TestCase):
         cfg = good_motor()
         cfg["move_timeout_open_ms"] = 5          # too small
         cfg["current_threshold"] = "550"         # text
-        cfg["heat_toggle_temp"] = 20.5           # not whole
+        cfg["heat_toggle_temp"] = "warm"         # not a number
         del cfg["sun_seconds"]                   # missing
         warnings, errors = cc.check_motor_config(cfg)
         self.assertEqual(errors, [])
@@ -116,12 +149,20 @@ class MotorTests(unittest.TestCase):
         errors = cc.check_motor_config(cfg)[1]
         self.assertEqual(len(errors), 3)
 
-    def test_duplicate_pin_is_fatal(self):
+    def test_shared_pin_only_warns(self):
+        # for example l_en and r_en of the IBT-2 tied to one GPIO: legitimate, must still boot
         cfg = good_motor()
-        cfg["pin"]["relay"]["heat"] = 9          # same as relay.light
-        errors = cc.check_motor_config(cfg)[1]
-        self.assertEqual(len(errors), 1)
-        self.assertTrue("pin 9 is used by both" in errors[0])
+        cfg["pin"]["ibt"]["r_en"] = cfg["pin"]["ibt"]["l_en"]
+        warnings, errors = cc.check_motor_config(cfg)
+        self.assertEqual(errors, [])
+        self.assertEqual(len(warnings), 1)
+        self.assertTrue("is used by both" in warnings[0])
+
+    def test_decimal_heat_threshold_is_kept(self):
+        cfg = good_motor()
+        cfg["heat_toggle_temp"] = 34.5
+        self.assertEqual(cc.check_motor_config(cfg), ([], []))
+        self.assertEqual(cfg["heat_toggle_temp"], 34.5)
 
 
 class FileTests(unittest.TestCase):

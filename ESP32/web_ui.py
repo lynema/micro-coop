@@ -68,13 +68,14 @@ PAGE = """<body><div class="w">
 <div class="c"><h2>Schedule</h2><dl>
 <dt>Sunrise<small>Door opens between 10m before and 10m after</small></dt><dd>{sunrise_str}</dd>
 <dt>Sunset</dt><dd>{sunset_str}</dd>
+<dt>Sun times from<small>Cache (year downloaded) or calculated when the cache has no entry</small></dt><dd>{sun_source}</dd>
 <dt>Sunset supplement<small>Extra time added after sunset</small></dt><dd>{padding_str}</dd>
 <dt>Door closes<small>10m after sunset plus supplement (capped by the failsafe close time when FAILSAFE is on), within a 10m window</small></dt><dd>{close_time_str}</dd>
 <dt>Failsafe open by<small>If failsafe, maintain open the door by sunrise or</small></dt><dd>{failsafe_open_str}</dd>
 <dt>Failsafe closed by<small>If failsafe, maintain closed the door by sunset</small></dt><dd>{failsafe_close_str}</dd>
 <dt>Recent action cooldown</dt><dd>{recent_action_flag}</dd>
 <dt>Last sync mday</dt><dd>{sync_time_str}</dd>
-<dt>Additional cached months</dt><dd>{max_cache_age}</dd>
+<dt>Months cached<small>Of 12, kept for the year</small></dt><dd>{cached_months} of 12</dd>
 <dt>Local time seconds</dt><dd>{local_time_seconds}</dd>
 </dl></div>
 <div class="c"><h2>Device</h2><dl>

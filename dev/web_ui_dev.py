@@ -54,7 +54,7 @@ class DevHandlers:
             "sunrise_str": "7:12:00 AM", "sunset_str": "4:35:00 PM", "padding_seconds": 1782.4,
             "close_seconds": 16 * 3600 + 35 * 60 + 1782 + 600,
             "failsafe_open_str": "7:00AM", "failsafe_close_str": "10:30PM",
-            "sync_time_str": 5, "max_cache_age": 6,
+            "sync_time_str": 5, "cached_months": 12, "sun_source": "cache 2026",
             "current_threshold": c["current_threshold"],
             "move_timeout_open_ms": c["move_timeout_open_ms"],
             "move_timeout_close_ms": c["move_timeout_close_ms"],
