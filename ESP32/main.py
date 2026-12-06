@@ -10,6 +10,7 @@ import esp32
 import gc
 import web_ui
 import config_check
+import status
 
 from ds3231_gen import *
 from motor_controller import MotorController
@@ -308,7 +309,23 @@ def build_page_state():
     current_current = "N/A"
     if current_sensor:
         current_current = current_sensor.get_current_ma()
-    return {
+
+    # the three status cards at the top: door, light, heat
+    now_sec = now[3] * 3600 + now[4] * 60 + now[5]
+    today = (sunrise_seconds, sunset_seconds) if sunrise_seconds is not None and sunset_seconds is not None else None
+    tomorrow = None
+    for rec in load_sun_data(None, LAT, LNG, ELEV, SUN_DOWNLOAD, 1).values():
+        rise, sett = parse_time(rec["sunrise"]), parse_time(rec["sunset"])
+        if rise is not None and sett is not None:
+            tomorrow = (rise, sett)
+    temp_age = None if last_temp_ms is None else time.ticks_diff(time.ticks_ms(), last_temp_ms) // 1000
+    cards = status.build(
+        now_sec, motor_controller.door_state, light.is_on(), heat.is_on(), last_temp_f, temp_age, bool(temp_ds),
+        today, tomorrow,
+        (FAILSAFE_CLOSED_TO_OPEN, FAILSAFE_OPEN_TO_CLOSED) if FAILSAFE else None,  # what the door follows without sun data
+        FAILSAFE, FAILSAFE_CLOSED_TO_OPEN, FAILSAFE_OPEN_TO_CLOSED,
+        motor_config["sun_seconds"], motor_config["heat_toggle_temp"], get_sunset_padding_time)
+    state = {
         "date_str": date_str,
         "local_time_str": local_time_str,
         "local_time_seconds": local_time_seconds,
@@ -332,14 +349,15 @@ def build_page_state():
         "log_html": '<br>'.join(log_buffer[::-1]),
         "internal_temperature": (esp32.mcu_temperature() * 9 / 5) + 32,
         "ds_temperature": (rtc_ds.temperature() * 9 / 5) + 32 if rtc_ds else None,
-        "out_ds_temperature": temp_ds.read_fahrenheit() if temp_ds else None,
+        "out_ds_temperature": last_temp_f,
         "free_memory": gc.mem_free() / 1024,
         "failsafe": FAILSAFE,
         "reset_cause": machine.reset_cause(),
-        "door_state": motor_controller.door_state,
         "last_highest_average_mv": motor_controller.last_higest_average_mv,
         "recent_action_flag": recent_action_flag,
     }
+    state.update(cards)
+    return state
 
 # Read the favicon once at startup. It is cosmetic, so a missing file must not stop the controller.
 try:
@@ -438,14 +456,18 @@ async def auto_door_check(now, sun_data):
             send_uart(desired_door_state[0])
             log(desired_door_state[1])
         
+last_temp_f = None   # last good outdoor reading and when it was taken; the web page shows these
+last_temp_ms = None  # instead of reading the sensor itself, so the page never touches the 1-Wire bus
+
 async def auto_temp_check(temp_relay):
-    global temp_ds
+    global temp_ds, last_temp_f, last_temp_ms
     if temp_ds:
         current_temp = temp_ds.read_fahrenheit()
         if current_temp is None:
             # DS18B20 read failed (CRC error); skip this cycle and keep relay state
             log(f"[WARN] Temp read returned None (heat relay on: {temp_relay.is_on()})")
             return
+        last_temp_f, last_temp_ms = current_temp, time.ticks_ms()
         #turn this back off if the temp is a few degrees over the toggle temp
         if temp_relay.is_on() and motor_config["heat_toggle_temp"] + 5 < current_temp:
             temp_relay.off()
@@ -462,22 +484,15 @@ async def auto_light_check(now, light_relay, sun_data):
             light_relay.off()
             log("[INFO] Turning light off (no sun data)")
         return
-    padding = get_sunset_padding_time(sunset_sec)
-
-    desired_daylight = motor_config["sun_seconds"]
-    actual_daylight = sunset_sec - sunrise_sec
-
-    if actual_daylight >= desired_daylight:
+    # the same windows the status card on the web page shows (status.light_windows)
+    windows = status.light_windows(sunrise_sec, sunset_sec, motor_config["sun_seconds"],
+                                   get_sunset_padding_time(sunset_sec))
+    if windows is None:
         # Enough natural light for the day, make sure relay is off
         if light_relay.is_on():
             light_relay.off()
         return
-
-    extension = (desired_daylight - actual_daylight) // 2
-    light_on_start_sunrise = sunrise_sec - extension
-    light_on_end_sunrise = sunrise_sec + 300
-    light_on_start_sunset = sunset_sec - 300
-    light_on_end_sunset = sunset_sec + extension + padding
+    (light_on_start_sunrise, light_on_end_sunrise), (light_on_start_sunset, light_on_end_sunset) = windows
 
     if (light_on_start_sunrise <= now_seconds < light_on_end_sunrise):
         if not light_relay.is_on():

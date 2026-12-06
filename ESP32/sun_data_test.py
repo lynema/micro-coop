@@ -53,7 +53,7 @@ def clean_dir():
     for name in os.listdir(TMP):
         os.remove(TMP + "/" + name)
     sd.CACHE_DIR = TMP
-    sd._memo = None
+    sd._memo = {}
     sd._next_build_ms = None
     sd._partial = None
 
@@ -378,12 +378,12 @@ class ManageCacheTests(unittest.TestCase):
         self.assertTrue(sd._next_build_ms is None)
 
     def test_successful_download_resets_todays_memo(self):
-        sd._memo = ("2026-12-05", (LAT, LNG, 0), {})
+        sd._memo = {0: ("2026-12-05", (LAT, LNG, 0), {})}
         for _ in range(10):
             self.call((2026, 12, 5, 0, 0, 0, 0, 0))
-        self.assertTrue(sd._memo is not None)             # not finished yet: still valid
+        self.assertTrue(sd._memo != {})                   # not finished yet: still valid
         self.call((2026, 12, 5, 0, 0, 0, 0, 0))
-        self.assertTrue(sd._memo is None)
+        self.assertEqual(sd._memo, {})
 
     def test_no_coordinates_no_requests(self):
         run(sd.manage_cache((2026, 12, 5, 0, 0, 0, 0, 0), None, None, self.logs.append))
@@ -417,6 +417,22 @@ class ManageCacheTests(unittest.TestCase):
 class LoadSunDataTests(unittest.TestCase):
     def setUp(self):
         clean_dir()
+
+    def test_tomorrow_is_a_different_day_and_is_remembered_separately(self):
+        today = sd.load_sun_data(None, LAT, LNG, ELEV, False)
+        tomorrow = sd.load_sun_data(None, LAT, LNG, ELEV, False, 1)
+        self.assertEqual(len(tomorrow), 1)
+        self.assertTrue(list(today.keys())[0] < list(tomorrow.keys())[0])
+        self.assertTrue(sd.load_sun_data(None, LAT, LNG, ELEV, False, 1) is tomorrow)
+        self.assertTrue(sd.load_sun_data(None, LAT, LNG, ELEV, False) is today)
+
+    def test_next_day_rolls_over_months_years_and_leap_days(self):
+        self.assertEqual(sd._next_day(2026, 12, 5), (2026, 12, 6))
+        self.assertEqual(sd._next_day(2026, 12, 31), (2027, 1, 1))
+        self.assertEqual(sd._next_day(2027, 2, 28), (2027, 3, 1))
+        self.assertEqual(sd._next_day(2028, 2, 28), (2028, 2, 29))
+        self.assertEqual(sd._next_day(2028, 2, 29), (2028, 3, 1))
+        self.assertEqual(sd._next_day(2026, 4, 30), (2026, 5, 1))
 
     def test_one_answer_per_day(self):
         a = sd.load_sun_data(None, LAT, LNG, ELEV)

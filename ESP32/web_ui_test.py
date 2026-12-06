@@ -164,6 +164,20 @@ class RenderTests(unittest.TestCase):
         self.assertIn('name="current_threshold"', second)
         self.assertTrue('name="action"' not in second)
 
+    def test_status_cards_come_first(self):
+        names = set(part.split("}")[0] for part in web_ui.PAGE.split("{")[1:])
+        state = {n: "x" for n in names}
+        state.update(padding_seconds=60, close_seconds=0, s_door="Open", s_door_next="Closes at 6:42 PM (in 1h 14m)",
+                     s_light="OFF", s_light_next="Turns on at 4:24 PM (in 3h 10m)", s_heat_temp="33.3°F",
+                     s_heat="Heat OFF", s_heat_next="turns on below 20°F", s_heat_age="read 4s ago")
+        html = web_ui.render_page(state)
+        door, light, heat, controls = (html.index("<h2>Door</h2>"), html.index("<h2>Light</h2>"),
+                                       html.index("<h2>Heat</h2>"), html.index("<h2>Controls</h2>"))
+        self.assertTrue(door < light < heat < controls)
+        for text in ("Closes at 6:42 PM (in 1h 14m)", "Turns on at 4:24 PM (in 3h 10m)", "33.3°F",
+                     "turns on below 20°F", "read 4s ago"):
+            self.assertTrue(text in html, text)
+
     def test_missing_state_key_fails(self):
         with self.assertRaises(KeyError):
             web_ui.render_page({})

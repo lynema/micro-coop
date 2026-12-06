@@ -24,7 +24,7 @@ PAUSE_S = 0.3                  # between requests when a whole month is fetched 
 REQUEST_TIMEOUT_S = 10         # used only if the HTTP library accepts a timeout
 _next_build_ms = None
 _partial = None                # month being downloaded: {"year", "month", "days", "next"}
-_memo = None                   # (date, (lat, lng, elev), result): the answer is computed once a day
+_memo = {}                     # days_ahead -> (date, (lat, lng, elev), result): each answer is computed once a day
 
 
 def days_in_month(year, month):
@@ -137,7 +137,7 @@ def build_month_step(year, month, lat, lng, log, feed=None):
         os.rename(path + ".tmp", path)
         _partial = None
         _remove_superseded()
-        _memo = None
+        _memo = {}
         log(f"Wrote sunrise/sunset cache for {year}/{month}")
         return "done"
     except Exception as e:
@@ -249,14 +249,27 @@ def sun_for_date(year, month, day, lat=None, lng=None, elev=0, log=None, expect_
     return {}
 
 
-def load_sun_data(log=None, lat=None, lng=None, elev=0, expect_cache=True):
-    """Today's sun data (see sun_for_date). Computed once a day; a new download resets it."""
+def _next_day(year, month, day):
+    if day < days_in_month(year, month):
+        return year, month, day + 1
+    if month < 12:
+        return year, month + 1, 1
+    return year + 1, 1, 1
+
+
+def load_sun_data(log=None, lat=None, lng=None, elev=0, expect_cache=True, days_ahead=0):
+    """Sun data for today (days_ahead=0) or tomorrow (days_ahead=1), see sun_for_date.
+    Each answer is computed once a day; a new download resets them."""
     global _memo
     now = time.localtime()
-    date_str = f"{now[0]:04d}-{now[1]:02d}-{now[2]:02d}"
+    y, m, d = now[0], now[1], now[2]
+    for _ in range(days_ahead):
+        y, m, d = _next_day(y, m, d)
+    date_str = f"{y:04d}-{m:02d}-{d:02d}"
     key = (lat, lng, elev)
-    if _memo and _memo[0] == date_str and _memo[1] == key:
-        return _memo[2]
-    data = sun_for_date(now[0], now[1], now[2], lat, lng, elev, log, expect_cache)
-    _memo = (date_str, key, data)
+    hit = _memo.get(days_ahead)
+    if hit and hit[0] == date_str and hit[1] == key:
+        return hit[2]
+    data = sun_for_date(y, m, d, lat, lng, elev, log, expect_cache)
+    _memo[days_ahead] = (date_str, key, data)
     return data

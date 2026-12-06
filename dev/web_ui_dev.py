@@ -9,11 +9,33 @@ Not for the board: keep this file out of ESP32/.
 import sys, time, socket
 sys.path.insert(0, "ESP32")
 import web_ui
+import status
+import sun_calc
+from time_utils import offset_minutes
 
 PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 8080
+# optional second argument HH:MM pretends it is that time of day, to see the status cards at any hour:
+#   micropython dev/web_ui_dev.py 8080 16:20
+FAKE_CLOCK = None
+if len(sys.argv) > 2:
+    h, m = sys.argv[2].split(":")
+    FAKE_CLOCK = int(h) * 3600 + int(m) * 60
+
+LAT, LNG, ELEV = 40.741895, -73.989308, 42            # the real sun times for these coordinates are used
+FAILSAFE_C2O, FAILSAFE_O2C = 7 * 3600, 22 * 3600 + 30 * 60
+TEMP_F = 33.3
+
+
+def padding(sunset):
+    return (FAILSAFE_O2C - sunset) * .33 if sunset < FAILSAFE_O2C else 0
+
+
+def sun_times(offset_days):
+    t = time.localtime(time.mktime(time.localtime()[:3] + (12, 0, 0, 0, 0)) + offset_days * 86400)
+    return sun_calc.local_seconds(t[0], t[1], t[2], LAT, LNG, offset_minutes(t[0], t[1], t[2]), ELEV)
 
 S = {
-    "door": "closed", "failsafe": True, "heat": False, "light": False,
+    "door": "close", "failsafe": True, "heat": False, "light": False,
     "cfg": {"current_threshold": 1200, "move_timeout_open_ms": 9000, "move_timeout_close_ms": 8000,
             "sun_seconds": 50400, "heat_toggle_temp": 35},
     # newest last; same format as main.py's log()
@@ -47,12 +69,20 @@ class DevHandlers:
     def page(self):
         t = time.localtime()
         c = S["cfg"]
-        return web_ui.render_page({
+        now_sec = FAKE_CLOCK if FAKE_CLOCK is not None else t[3] * 3600 + t[4] * 60 + t[5]
+        today, tomorrow = sun_times(0), sun_times(1)
+        cards = status.build(
+            now_sec, S["door"], S["light"], S["heat"], TEMP_F, 4, True, today, tomorrow,
+            (FAILSAFE_C2O, FAILSAFE_O2C) if S["failsafe"] else None,
+            S["failsafe"], FAILSAFE_C2O, FAILSAFE_O2C, c["sun_seconds"], c["heat_toggle_temp"], padding)
+        pad = padding(today[1])
+        state = {
             "date_str": f"{t[0]:04d}-{t[1]:02d}-{t[2]:02d}",
-            "local_time_str": f"{t[3]:02d}:{t[4]:02d}:{t[5]:02d}",
-            "local_time_seconds": t[3] * 3600 + t[4] * 60 + t[5],
-            "sunrise_str": "7:12:00 AM", "sunset_str": "4:35:00 PM", "padding_seconds": 1782.4,
-            "close_seconds": 16 * 3600 + 35 * 60 + 1782 + 600,
+            "local_time_str": f"{now_sec // 3600:02d}:{now_sec % 3600 // 60:02d}:{now_sec % 60:02d}",
+            "local_time_seconds": now_sec,
+            "sunrise_str": web_ui.fmt_clock(today[0]), "sunset_str": web_ui.fmt_clock(today[1]),
+            "padding_seconds": pad,
+            "close_seconds": today[1] + pad + 600,
             "failsafe_open_str": "7:00AM", "failsafe_close_str": "10:30PM",
             "sync_time_str": 5, "cached_months": 12, "sun_source": "cache 2026",
             "current_threshold": c["current_threshold"],
@@ -61,10 +91,12 @@ class DevHandlers:
             "sun_seconds": c["sun_seconds"], "heat_toggle_temp": c["heat_toggle_temp"],
             "current_current": 42, "heat_status": onoff(S["heat"]), "light_status": onoff(S["light"]),
             "log_html": "<br>".join(S["logs"][::-1]),
-            "internal_temperature": 98.6, "ds_temperature": 70.2, "out_ds_temperature": 33.3,
+            "internal_temperature": 98.6, "ds_temperature": 70.2, "out_ds_temperature": TEMP_F,
             "free_memory": 101.5, "failsafe": S["failsafe"], "reset_cause": 1,
-            "door_state": S["door"], "last_highest_average_mv": 777, "recent_action_flag": False,
-        })
+            "last_highest_average_mv": 777, "recent_action_flag": False,
+        }
+        state.update(cards)
+        return web_ui.render_page(state)
 
     def status(self):
         return {"door": S["door"], "current_mv": 42}

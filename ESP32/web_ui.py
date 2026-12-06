@@ -28,8 +28,15 @@ body{margin:0;padding:12px;background:var(--bg);color:var(--fg);font:15px/1.4 sy
 h1{font-size:1.35em;margin:6px 2px 12px}
 h2{font-size:.75em;text-transform:uppercase;letter-spacing:.08em;color:var(--mut);margin:0 0 10px}
 .c{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px;margin-bottom:12px}
-.door{display:flex;justify-content:space-between;align-items:center}
-.door b{font-size:1.5em;text-transform:capitalize}
+.top{display:flex;justify-content:space-between;align-items:flex-end;margin-bottom:12px}
+.top h1{margin:6px 2px 0}
+.tm{text-align:right;color:var(--mut);line-height:1.25}.tm b{color:var(--fg);font-size:1.25em}
+.sg{display:grid;grid-template-columns:repeat(auto-fit,minmax(215px,1fr));gap:12px;margin-bottom:12px}
+.sg .c{margin:0}
+.s{border-left:5px solid var(--line)}
+.s.s-green{border-left-color:var(--ok)}.s.s-amber{border-left-color:#e0a800}.s.s-orange{border-left-color:#e2603a}.s.s-red{border-left-color:var(--bad)}
+.big{font-size:1.8em;font-weight:700;line-height:1.15;margin:0 0 6px}
+.s p{margin:0}.s small{color:var(--mut)}
 .g{display:grid;grid-template-columns:repeat(auto-fill,minmax(140px,1fr));gap:8px}
 button{font:inherit;padding:10px 8px;border:1px solid var(--line);border-radius:8px;background:var(--card);color:var(--fg);cursor:pointer}
 button:hover{border-color:var(--acc)}
@@ -49,9 +56,12 @@ dd{margin:0;text-align:right;font-weight:600}
 # Body, filled with PAGE.format(**state). Every {name} must exist in the state dict.
 # Form field names and button values are parsed by parse_action/parse_settings; keep them in sync.
 PAGE = """<body><div class="w">
-<h1>Auto Coop Door</h1>
-<div class="c door"><div><h2>Door</h2><b>{door_state}</b></div>
-<div style="text-align:right"><h2>Local time</h2><b>{local_time_str}</b><br><small>{date_str}</small></div></div>
+<div class="top"><h1>Auto Coop Door</h1><div class="tm"><b>{local_time_str}</b><br><small>{date_str}</small></div></div>
+<div class="sg">
+<div class="c s {s_door_cls}"><h2>Door</h2><div class="big">{s_door}</div><p>{s_door_next}</p></div>
+<div class="c s {s_light_cls}"><h2>Light</h2><div class="big">{s_light}</div><p>{s_light_next}</p></div>
+<div class="c s {s_heat_cls}"><h2>Heat</h2><div class="big">{s_heat_temp}</div><p><b>{s_heat}</b>, {s_heat_next}</p><small>{s_heat_age}</small></div>
+</div>
 <form action="/" method="get">
 <div class="c"><h2>Controls</h2><div class="g">
 <button class="p" name="action" value="open">Open</button>

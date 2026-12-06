@@ -56,6 +56,13 @@ def auto_check(
     return (CLOSE_STATE, FAILSAFE_NIGHTTIME_MSG)
 
 
+def open_start_sec(sunrise_sec, FAILSAFE, MAX_CLOSED_TO_OPEN):
+    """Second of the day when the open window starts (same rule as auto_check): 10 minutes
+    before sunrise, or before the failsafe open time if that is earlier."""
+    effective_open = min(sunrise_sec, MAX_CLOSED_TO_OPEN) if FAILSAFE else sunrise_sec
+    return effective_open - 600
+
+
 def close_start_sec(padded_sunset_sec, FAILSAFE, MAX_OPEN_TO_CLOSED):
     """Second of the day when the close window opens (same rule as auto_check).
 
@@ -66,6 +73,15 @@ def close_start_sec(padded_sunset_sec, FAILSAFE, MAX_OPEN_TO_CLOSED):
 
 
 if __name__ == "__main__":
+
+    # open_start_sec must agree with auto_check's open window (no failsafe, so only the window opens it)
+    _t = open_start_sec(5000, False, 0)
+    assert _t == 4400
+    assert auto_check(_t, 5000, 10000, False, 0, 0) == ("open", "Opening door")
+    assert auto_check(_t - 1, 5000, 10000, False, 0, 0) is None
+    assert open_start_sec(5000, True, 3000) == 2400      # the failsafe open time wins when it is earlier
+    assert open_start_sec(5000, True, 9000) == 4400      # ...and never makes it later
+    assert open_start_sec(5000, False, 3000) == 4400
 
     # close_start_sec must agree with auto_check's close window
     for _failsafe in (False, True):
