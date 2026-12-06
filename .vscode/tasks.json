@@ -1,0 +1,49 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "Upload to board",
+      "detail": "Copy the program files to the ESP32 and restart it (needs mpremote; Ctrl+Shift+B). Unchanged files are skipped. Not while the door is moving.",
+      "type": "shell",
+      "command": "mpremote cp ESP32/main.py ESP32/web_ui.py ESP32/status.py ESP32/sun_data_utils.py ESP32/sun_calc.py ESP32/time_utils.py ESP32/config_check.py ESP32/door.py ESP32/motor_controller.py : + reset",
+      "group": { "kind": "build", "isDefault": true },
+      "presentation": { "panel": "shared", "clear": true }
+    },
+    {
+      "label": "Upload everything (first time)",
+      "detail": "The program files plus the drivers and favicon. config.json and motor_config.json are NOT copied: they live on the board.",
+      "type": "shell",
+      "command": "mpremote cp ESP32/main.py ESP32/web_ui.py ESP32/status.py ESP32/sun_data_utils.py ESP32/sun_calc.py ESP32/time_utils.py ESP32/config_check.py ESP32/door.py ESP32/motor_controller.py ESP32/relay_controller.py ESP32/neo_pixel.py ESP32/temperature_sensor.py ESP32/ds18x20.py ESP32/onewire.py ESP32/ds3231_gen.py ESP32/current_sensor.py ESP32/ina219.py ESP32/favicon.ico : + reset",
+      "presentation": { "panel": "shared", "clear": true }
+    },
+    {
+      "label": "Board log (serial)",
+      "detail": "Everything the board prints, live, including Python tracebacks. Ctrl+] leaves it. Avoid Ctrl+C and Ctrl+D: they stop and restart the program.",
+      "type": "shell",
+      "command": "mpremote repl",
+      "presentation": { "panel": "dedicated", "focus": true }
+    },
+    {
+      "label": "Reset board",
+      "type": "shell",
+      "command": "mpremote reset",
+      "presentation": { "panel": "shared" }
+    },
+    {
+      "label": "Run tests (PC)",
+      "detail": "All test files with python3. Run them with micropython too, see README.",
+      "type": "shell",
+      "command": "python3 door.py && python3 status_test.py && python3 web_ui_test.py && python3 config_check_test.py && python3 sun_data_test.py",
+      "options": { "cwd": "${workspaceFolder}/ESP32" },
+      "group": { "kind": "test", "isDefault": true },
+      "presentation": { "panel": "shared", "clear": true }
+    },
+    {
+      "label": "Web page demo (browser)",
+      "detail": "Fake hardware at http://localhost:8080 (needs micropython). Stop it with the trash icon.",
+      "type": "shell",
+      "command": "micropython dev/web_ui_dev.py 8080",
+      "presentation": { "panel": "dedicated" }
+    }
+  ]
+}

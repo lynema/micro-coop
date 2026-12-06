@@ -3,7 +3,7 @@
   "move_timeout_open_ms": 55000,
   "sun_seconds": 36000,
   "heat_toggle_temp": 20,
-  "current_threshold": 550
+  "current_threshold": 550,
   "pin": {
     "temp": {
       "data": 4

@@ -3,11 +3,14 @@ import network, socket, time, urequests, machine, json, os, ntptime
 from machine import UART, RTC, WDT, Timer, I2C, Pin, PWM
 import _thread
 from time_utils import is_dst, get_est_offset, parse_time, today_times
-from sun_data_utils import build_month_cache, load_sun_data, manage_cache, max_cache_age_months
+from sun_data_utils import load_sun_data, manage_cache, cached_months
 import uasyncio as asyncio
 import sys
 import esp32
 import gc
+import web_ui
+import config_check
+import status
 
 from ds3231_gen import *
 from motor_controller import MotorController
@@ -15,9 +18,8 @@ from current_sensor import CurrentSensor
 from neo_pixel import NeoPixelController
 from temperature_sensor import DS18B20Sensor
 from relay_controller import Relay
-from door import auto_check
+from door import auto_check, close_start_sec
 
-DEBUG = True
 log_buffer = []
 MAX_LOG_LINES = 60
 FAILSAFE=True
@@ -26,7 +28,7 @@ HTML_SERVER_RUNNING=False
 FAILSAFE_OPEN_TO_CLOSED = 22 * 3600 + 30 * 60   # 10:30 PM
 FAILSAFE_CLOSED_TO_OPEN = 7 * 3600             # 7:00 AM
 
-wdt = machine.WDT(timeout=90000)
+wdt = machine.WDT(timeout=300000)
 
 # Track recent door action status with a timer flag
 recent_action_flag = False
@@ -46,14 +48,19 @@ def log(msg):
 
 CONFIG_FILE = "config.json"
 MOTOR_CONFIG_FILE = "motor_config.json"
-def load_config(file):
-    with open(file) as f:
-        cfg = json.load(f)
-    return cfg
-
-config = load_config(CONFIG_FILE)
-motor_config = load_config(MOTOR_CONFIG_FILE)
+config, _config_warnings = config_check.load_config(CONFIG_FILE)
+motor_config, _motor_warnings, _motor_errors = config_check.load_motor_config(MOTOR_CONFIG_FILE)
+for _p in _config_warnings + _motor_warnings:
+    log(f"[WARN] {_p}")
+if _motor_errors:
+    for _p in _motor_errors:
+        log(f"[ERROR] {_p}")
+    config_check.save_report(_motor_errors)  # also written to config_error.txt
+    raise ValueError("motor_config.json is not usable: " + "; ".join(_motor_errors))
+config_check.clear_report()
 LAT, LNG = config["latitude"], config["longitude"]
+ELEV = config["elevation"]  # metres, only used when sunrise/sunset has to be calculated
+SUN_DOWNLOAD = config["sun_download"]  # on by default; "sun_download": false in config.json turns it off
 SSID, PASSWORD = config["ssid"], config["password"]
 
 def get_pins(config, device, required_keys):
@@ -84,6 +91,7 @@ try:
     
 except ValueError as e:
     print("Configuration error:", e)
+    log(f"[ERROR] Configuration error: {e}")
     
 #t-picoc3 i2c = I2C(0, sda=Pin(24), scl=Pin(21))
 #i2c = I2C(0, sda=Pin(i2c_pins["sda"], Pin.OUT), scl=Pin(i2c_pins["sdc"], Pin.OUT), freq=10000) 
@@ -156,6 +164,15 @@ def get_sunset_padding_time(sunset_sec):
     global FAILSAFE_OPEN_TO_CLOSED
     return (FAILSAFE_OPEN_TO_CLOSED - sunset_sec) * .33  if sunset_sec < FAILSAFE_OPEN_TO_CLOSED else 0
 
+def seconds_to_time(seconds):
+    seconds %= 86400
+    hours = seconds // 3600
+    minutes = (seconds % 3600) // 60
+    suffix = "AM" if hours < 12 else "PM"
+    hours = hours % 12
+    if hours == 0:
+        hours = 12
+    return f"{hours}:{minutes:02d}{suffix}"
 
 def sync_time():
     global config, LAST_NTP_SYNC_MDAY
@@ -179,7 +196,41 @@ def restore_time_from_ds3231():
     log("[INFO] System time restored from DS3231")
     
 def run_motor_thread(action):
-    motor_controller.safe_move(action, log)
+    try:
+        motor_controller.safe_move(action, log)
+    except Exception as e:
+        # safe_move only stops the motor on its normal exit paths, so stop it here
+        motor_controller.motor_stop()
+        motor_controller.door_state = "stopped"  # lets the next auto check try again
+        log(f"[ERROR] Motor {action} failed, motor stopped: {type(e).__name__}: {e}")
+        sys.print_exception(e)
+
+RESET_FILE = "last_reset.txt"
+
+def reset_device(reason):
+    """Save the reason and recent log lines (the RAM log is lost on reset), then reset."""
+    log(f"[WARN] Resetting: {reason}")
+    try:
+        with open(RESET_FILE, "w") as f:
+            f.write("\n".join(log_buffer[-12:]))
+    except Exception as e:
+        print(f"could not save reset reason: {e}")
+    machine.reset()
+
+def log_previous_reset():
+    """At startup, put the lines saved by reset_device back into the log, once."""
+    try:
+        with open(RESET_FILE) as f:
+            saved = f.read()
+        os.remove(RESET_FILE)
+        log("[BOOT] Log saved before the last reset:")
+        for line in saved.split("\n"):
+            log_buffer.append("    " + line)
+        del log_buffer[:-MAX_LOG_LINES]  # log() only trims one line per call, so keep the cap here
+    except OSError:
+        pass  # no saved reset reason (power-up, watchdog, or crash)
+    except Exception as e:
+        log(f"[ERROR] Could not read {RESET_FILE}: {e}")
 
 # --- UART Interface ---
 def send_uart(line, retry_count=0, log_response=True):
@@ -236,160 +287,119 @@ def connect_wifi(wifi):
           time.sleep(1)
           timeout -= 1
     if wifi.isconnected() and not HTML_SERVER_RUNNING:
-        _thread.start_new_thread(serve, ())
+        _thread.start_new_thread(web_ui.serve, (web_handlers, log))
         HTML_SERVER_RUNNING = True
         log(f"[INFO] Web UI starting at http://{wifi.ifconfig()[0]}")
     return wifi.ifconfig()[0] if wifi.isconnected() else None
 
 
-# --- HTML PAGE ---
-def html_page():
-    global FAILSAFE_OPEN_TO_CLOSED
+# --- WEB UI (rendering and request handling live in web_ui.py) ---
+def build_page_state():
+    """Collect live values for web_ui.render_page. Must read globals at call time."""
     now = time.localtime()
     date_str = f"{now[0]:04d}-{now[1]:02d}-{now[2]:02d}"
     local_time_str = f"{now[3]:02d}:{now[4]:02d}:{now[5]:02d}"
     local_time_seconds = parse_time(local_time_str + " MIL")
-    sun_data = load_sun_data()
+    sun_data = load_sun_data(None, LAT, LNG, ELEV, SUN_DOWNLOAD)
     sunrise_seconds, sunset_seconds = today_times(sun_data)
-    sunrise_str = sun_data.get(date_str, {}).get('sunrise', 'N/A')
-    padding = get_sunset_padding_time(sunset_seconds)
-    sunset_str = sun_data.get(date_str, {}).get('sunset', 'N/A')
-    sync_time_str = LAST_NTP_SYNC_MDAY
-    current_threshold = motor_config.get("current_threshold", "N/A")
-    move_timeout_open_ms = motor_config.get("move_timeout_open_ms", "N/A")
-    move_timeout_close_ms = motor_config.get("move_timeout_close_ms", "N/A")
-    sun_seconds = motor_config.get("sun_seconds", "N/A")
-    heat_toggle_temp = motor_config.get("heat_toggle_temp", "N/A")
-
-    max_cache_age = max_cache_age_months(now[0], now[1])
+    padding_seconds = close_seconds = None  # shown as N/A when there is no sun data for today
+    if sunrise_seconds is not None and sunset_seconds is not None:
+        padding_seconds = get_sunset_padding_time(sunset_seconds)
+        close_seconds = close_start_sec(sunset_seconds + padding_seconds, FAILSAFE, FAILSAFE_OPEN_TO_CLOSED)
     current_current = "N/A"
     if current_sensor:
         current_current = current_sensor.get_current_ma()
-    heat_status = "ON" if heat.is_on() else "OFF"
-    light_status = "ON" if light.is_on() else "OFF"
 
-    log_html = '<br>'.join(log_buffer[::-1])
-    internal_temperature = (esp32.mcu_temperature() * 9 / 5) + 32
-    ds_temperature = (rtc_ds.temperature() * 9 / 5) + 32 if rtc_ds else None
-    out_ds_temperature = temp_ds.read_fahrenheit() if temp_ds else None
-    free_memory = gc.mem_free() / 1024
-    return f"""<!DOCTYPE html><html><body>
-<h2>Auto Coop Door</h2>
-<form action="/" method="get">
-<button name="action" value="open">Open</button>
-<button name="action" value="close">Close</button>
-<button name="action" value="stop">Stop</button>
-<button name="action" value="sync">Sync Time</button>
-<button name="action" value="failsafe">Toggle FAILSAFE from <b>{FAILSAFE}</b></button>
-<button name="action" value="toggle_heat">Toggle Heat from <b>{heat_status}</b></button> 
-<button name="action" value="toggle_light">Toggle Light from <b>{light_status}</b></button> 
-<button name="action" value="reset">Reset()</button>
-<br><br>
-Current Threshold: <input name="current_threshold" type="number" value="{current_threshold}">
-Timeout Open (ms): <input name="move_timeout_open_ms" type="number" value="{move_timeout_open_ms}">
-Timeout Close (ms): <input name="move_timeout_close_ms" type="number" value="{move_timeout_close_ms}">
-Seconds of daylight for light (ms): <input name="sun_seconds" type="number" value="{sun_seconds}">
-Heat on below this temp: <input name="heat_toggle_temp" type="number" value="{heat_toggle_temp}">
-<button type="submit" name="Update Settings" value="1">Update Settings</button>
-</form>
-<p>
-MCU Temp: <b>{internal_temperature}F</b>
- DS3231 Temp: <b>{ds_temperature}F</b>
- DS18X20 Temp: <b>{out_ds_temperature}F</b>
-</p>
-<p>Last Reset:<b>{machine.reset_cause()}</b> Free Mem: <b>{free_memory}KB</b></p>
-<p>Door: <b>{motor_controller.door_state}</b></p>
-<p>Current Current: <b>{current_current} mV</b></p>
-<p>Last Highest Average Current:<b> {motor_controller.last_higest_average_mv} mV</b></p>
-<p>Local Date and Time: <b>{date_str} {local_time_str}</b></p>
-<p>Local Time Seconds: <b>{local_time_seconds}</b></p>
-<p>Sunrise (Door opens between 10m before and 10m after): <b>{sunrise_str}</b></p>
-<p>Sunset (Door closes between 10-20m after plus padding): <b>{sunset_str} {padding}</b></p>
-<p>Closed to Open Threshold Seconds: <b>{FAILSAFE_CLOSED_TO_OPEN}</b></p>
-<p>Open to Closed Threshold Seconds: <b>{FAILSAFE_OPEN_TO_CLOSED}</b></p>
-<p>Recent Action Cooldown: <b>{recent_action_flag}</b></p>
-<p>Last Sync Mday: <b>{sync_time_str}</b></p>
-<p>Additional Cached Months: <b>{max_cache_age}</b></p>
-<h3>Logs</h3><div style='font-family:monospace;'>{log_html}</div>
-</body></html>"""
+    # the three status cards at the top: door, light, heat
+    now_sec = now[3] * 3600 + now[4] * 60 + now[5]
+    today = (sunrise_seconds, sunset_seconds) if sunrise_seconds is not None and sunset_seconds is not None else None
+    tomorrow = None
+    for rec in load_sun_data(None, LAT, LNG, ELEV, SUN_DOWNLOAD, 1).values():
+        rise, sett = parse_time(rec["sunrise"]), parse_time(rec["sunset"])
+        if rise is not None and sett is not None:
+            tomorrow = (rise, sett)
+    temp_age = None if last_temp_ms is None else time.ticks_diff(time.ticks_ms(), last_temp_ms) // 1000
+    cards = status.build(
+        now_sec, motor_controller.door_state, light.is_on(), heat.is_on(), last_temp_f, temp_age, bool(temp_ds),
+        today, tomorrow,
+        (FAILSAFE_CLOSED_TO_OPEN, FAILSAFE_OPEN_TO_CLOSED) if FAILSAFE else None,  # what the door follows without sun data
+        FAILSAFE, FAILSAFE_CLOSED_TO_OPEN, FAILSAFE_OPEN_TO_CLOSED,
+        motor_config["sun_seconds"], motor_config["heat_toggle_temp"], get_sunset_padding_time)
+    state = {
+        "date_str": date_str,
+        "local_time_str": local_time_str,
+        "local_time_seconds": local_time_seconds,
+        "sunrise_str": sun_data.get(date_str, {}).get('sunrise', 'N/A'),
+        "sunset_str": sun_data.get(date_str, {}).get('sunset', 'N/A'),
+        "padding_seconds": padding_seconds,
+        "close_seconds": close_seconds,
+        "failsafe_open_str": seconds_to_time(FAILSAFE_CLOSED_TO_OPEN),
+        "failsafe_close_str": seconds_to_time(FAILSAFE_OPEN_TO_CLOSED),
+        "sync_time_str": LAST_NTP_SYNC_MDAY,
+        "current_threshold": motor_config.get("current_threshold", "N/A"),
+        "move_timeout_open_ms": motor_config.get("move_timeout_open_ms", "N/A"),
+        "move_timeout_close_ms": motor_config.get("move_timeout_close_ms", "N/A"),
+        "sun_seconds": motor_config.get("sun_seconds", "N/A"),
+        "heat_toggle_temp": motor_config.get("heat_toggle_temp", "N/A"),
+        "cached_months": cached_months(),
+        "sun_source": sun_data.get(date_str, {}).get("source", "none"),
+        "current_current": current_current,
+        "heat_status": "ON" if heat.is_on() else "OFF",
+        "light_status": "ON" if light.is_on() else "OFF",
+        "log_html": '<br>'.join(log_buffer[::-1]),
+        "internal_temperature": (esp32.mcu_temperature() * 9 / 5) + 32,
+        "ds_temperature": (rtc_ds.temperature() * 9 / 5) + 32 if rtc_ds else None,
+        "out_ds_temperature": last_temp_f,
+        "free_memory": gc.mem_free() / 1024,
+        "failsafe": FAILSAFE,
+        "reset_cause": machine.reset_cause(),
+        "last_highest_average_mv": motor_controller.last_higest_average_mv,
+        "recent_action_flag": recent_action_flag,
+    }
+    state.update(cards)
+    return state
 
-# Read the PNG file and print out the byte data
-with open("favicon.ico", "rb") as f:
-    favicon_data = f.read()
+# Read the favicon once at startup. It is cosmetic, so a missing file must not stop the controller.
+try:
+    with open("favicon.ico", "rb") as f:
+        favicon_data = f.read()
+except Exception as e:
+    favicon_data = b""
+    log(f"[ERROR] favicon.ico not loaded: {e}")
 
-# --- WEB SERVER MODIFICATION ---
-def serve():
-    s = socket.socket()
-    try:
+class WebHandlers:
+    """Hardware-side callbacks used by web_ui.serve / web_ui.handle_request."""
+    favicon = favicon_data
+
+    def page(self):
+        return web_ui.render_page(build_page_state())
+
+    def status(self):
+        return {"door": motor_controller.door_state, "current_mv": current_sensor.get_current_ma()}
+
+    def action(self, name):
         global FAILSAFE
-        addr = socket.getaddrinfo('0.0.0.0', 80)[0][-1]
-        s.bind(addr)
-        s.listen(1)
-        log("[INFO] Web server started on port 80")
-        while True:
-            cl, addr = s.accept()
-            try:
-                req = cl.recv(1024).decode()
+        if name in ("open", "close", "stop"):
+            log(f"[INFO] Sending {name}")
+            send_uart(name)
+        elif name == "sync":
+            sync_time()
+        elif name == "failsafe":
+            FAILSAFE = not FAILSAFE
+        elif name == "toggle_heat":
+            heat.toggle()
+        elif name == "toggle_light":
+            light.toggle()
+        elif name == "reset":
+            reset_device("reset button on the web page")
 
-                if 'GET /?' in req:
-                    if 'action=open' in req:
-                        log("[INFO] Sending open")
-                        send_uart("open")
-                    elif 'action=close' in req:
-                        log("[INFO] Sending close")
-                        send_uart("close")
-                    elif 'action=stop' in req:
-                        log("[INFO] Sending stop")
-                        send_uart("stop")
-                    elif 'action=sync' in req:
-                        sync_time()
-                    elif 'action=failsafe' in req:
-                        FAILSAFE = not FAILSAFE
-                    elif 'action=toggle_heat' in req:
-                        heat.toggle()
-                    elif 'action=toggle_light' in req:
-                        light.toggle()
-                    elif 'action=reset' in req:
-                        machine.reset()
-                    # Only update settings if submit button was clicked
-                    if 'Update+Settings' in req:
-                        for key in ["current_threshold", "move_timeout_open_ms", "move_timeout_close_ms", "heat_toggle_temp", "sun_seconds"]:
-                            if f"{key}=" in req:
-                                try:
-                                    val = int(req.split(f"{key}=")[1].split("&")[0])
-                                    if val != motor_config.get(key):
-                                        send_uart(f"{key}:{val}")
-                                except:
-                                    pass                          
-                        #fetch_motor_config()
-                    cl.send("HTTP/1.0 302 Found\r\nLocation: /\r\n\r\n")
-                    continue
+    def update_settings(self, settings):
+        for key, val in settings.items():
+            if val != motor_config.get(key):
+                send_uart(f"{key}:{val}")
 
-                elif 'GET /status' in req:
-                    cl.send("HTTP/1.0 200 OK\r\nContent-Type: application/json\r\n\r\n")
-                    cl.send(json.dumps({"door": motor_controller.door_state, "current_mv": current_sensor.get_current_ma()}))
-                    continue
+web_handlers = WebHandlers()
 
-                elif 'GET /ping' in req:
-                    cl.send("HTTP/1.0 200 OK\r\nContent-Type: text/plain\r\n\r\npong")
-                    continue
-                elif 'GET /favicon.ico' in req:
-                    # Send the ICO data with caching headers
-                    cl.send(b"HTTP/1.1 200 OK\r\n")
-                    cl.send(b"Content-Type: image/x-icon\r\n")
-                    cl.send(b"Cache-Control: public, max-age=31536000\r\n")  # Cache for 1 year
-                    cl.send(b"Connection: close\r\n\r\n")
-                    cl.send(favicon_data)
-                    continue
-                cl.sendall(html_page())
-            finally:
-                cl.close()
-    except Exception as e:
-        log(f"[ERROR] Serve crashed: {e}")
-        sys.print_exception(e)
-    finally:
-        s.close()  # Always close the socket when done        
-        
 def serve_health_check(ip):
     failure_count = 0
     while failure_count < 3:
@@ -414,24 +424,50 @@ def serve_health_check(ip):
 async def check_serve_health(ip):
     if ip:
         if not serve_health_check(ip):
-            log("log Website is down. Restarting...")
-            machine.reset()
+            reset_device("web server is not answering /ping")
     
+_no_sun_data_logged = None  # (month, mday) of the last "no sun data" log, so it logs once a day
+
+def sun_times_or_log(now, sun_data):
+    """Today's (sunrise_sec, sunset_sec), or (None, None) with one error log per day if missing."""
+    global _no_sun_data_logged
+    sunrise_sec, sunset_sec = today_times(sun_data)
+    if sunrise_sec is None or sunset_sec is None:
+        day = (now[1], now[2])
+        if _no_sun_data_logged != day:
+            _no_sun_data_logged = day
+            log(f"[ERROR] No sunrise/sunset data for {now[0]:04d}-{now[1]:02d}-{now[2]:02d}")
+        return None, None
+    return sunrise_sec, sunset_sec
+
 async def auto_door_check(now, sun_data):
     global recent_action_flag, FAILSAFE, FAILSAFE_CLOSED_TO_OPEN, FAILSAFE_OPEN_TO_CLOSED
     now_sec = now[3]*3600 + now[4]*60 + now[5]
-    sunrise_sec, sunset_sec = today_times(sun_data)
-    if sunrise_sec and sunset_sec and not recent_action_flag:
+    sunrise_sec, sunset_sec = sun_times_or_log(now, sun_data)
+    if sunrise_sec is None:
+        if not FAILSAFE:
+            return
+        # No sun data: fall back to the failsafe schedule so the door still complies
+        sunrise_sec, sunset_sec = FAILSAFE_CLOSED_TO_OPEN, FAILSAFE_OPEN_TO_CLOSED
+    if not recent_action_flag:
         desired_door_state = auto_check(now_sec, sunrise_sec, sunset_sec + get_sunset_padding_time(sunset_sec)
 , FAILSAFE, FAILSAFE_CLOSED_TO_OPEN, FAILSAFE_OPEN_TO_CLOSED)
         if desired_door_state != None and desired_door_state[0] != motor_controller.door_state:
             send_uart(desired_door_state[0])
             log(desired_door_state[1])
         
+last_temp_f = None   # last good outdoor reading and when it was taken; the web page shows these
+last_temp_ms = None  # instead of reading the sensor itself, so the page never touches the 1-Wire bus
+
 async def auto_temp_check(temp_relay):
-    global temp_ds
+    global temp_ds, last_temp_f, last_temp_ms
     if temp_ds:
         current_temp = temp_ds.read_fahrenheit()
+        if current_temp is None:
+            # DS18B20 read failed (CRC error); skip this cycle and keep relay state
+            log(f"[WARN] Temp read returned None (heat relay on: {temp_relay.is_on()})")
+            return
+        last_temp_f, last_temp_ms = current_temp, time.ticks_ms()
         #turn this back off if the temp is a few degrees over the toggle temp
         if temp_relay.is_on() and motor_config["heat_toggle_temp"] + 5 < current_temp:
             temp_relay.off()
@@ -441,23 +477,22 @@ async def auto_temp_check(temp_relay):
     
 async def auto_light_check(now, light_relay, sun_data):
     now_seconds = now[3]*3600 + now[4]*60 + now[5]
-    sunrise_sec, sunset_sec = today_times(sun_data)
-    padding = get_sunset_padding_time(sunset_sec)
-
-    desired_daylight = motor_config["sun_seconds"]
-    actual_daylight = sunset_sec - sunrise_sec
-
-    if actual_daylight >= desired_daylight:
+    sunrise_sec, sunset_sec = sun_times_or_log(now, sun_data)
+    if sunrise_sec is None:
+        # No sun data: the light windows can't be known, so leave it off
+        if light_relay.is_on():
+            light_relay.off()
+            log("[INFO] Turning light off (no sun data)")
+        return
+    # the same windows the status card on the web page shows (status.light_windows)
+    windows = status.light_windows(sunrise_sec, sunset_sec, motor_config["sun_seconds"],
+                                   get_sunset_padding_time(sunset_sec))
+    if windows is None:
         # Enough natural light for the day, make sure relay is off
         if light_relay.is_on():
             light_relay.off()
         return
-
-    extension = (desired_daylight - actual_daylight) // 2
-    light_on_start_sunrise = sunrise_sec - extension
-    light_on_end_sunrise = sunrise_sec + 300
-    light_on_start_sunset = sunset_sec - 300
-    light_on_end_sunset = sunset_sec + extension + padding
+    (light_on_start_sunrise, light_on_end_sunrise), (light_on_start_sunset, light_on_end_sunset) = windows
 
     if (light_on_start_sunrise <= now_seconds < light_on_end_sunrise):
         if not light_relay.is_on():
@@ -472,16 +507,54 @@ async def auto_light_check(now, light_relay, sun_data):
             light_relay.off()
             log(f"[INFO] Turning light off")
         
+RESET_CAUSES = {1: "power-on", 2: "hard reset", 3: "watchdog", 4: "deep sleep wake", 5: "soft reset"}
+NTP_RETRY_MS = 10 * 60 * 1000
+_next_ntp_try_ms = None
+
 async def task_time_sync(now):
+    global _next_ntp_try_ms
     if now[3] > 3:
-        if LAST_NTP_SYNC_MDAY < now[2]:
-          log(f"[INFO] Attempting scheduled time sync for mday {now[2]}")
-          sync_time()
+        # != not <: with <, a last sync on the 31st blocked every sync until the next month ended
+        if LAST_NTP_SYNC_MDAY != now[2]:
+            if _next_ntp_try_ms is not None and time.ticks_diff(time.ticks_ms(), _next_ntp_try_ms) < 0:
+                return  # a recent attempt failed, wait before blocking on NTP again
+            log(f"[INFO] Attempting scheduled time sync for mday {now[2]}")
+            if sync_time():
+                _next_ntp_try_ms = None
+            else:
+                _next_ntp_try_ms = time.ticks_add(time.ticks_ms(), NTP_RETRY_MS)
+
+# One failing check must not stop the others, so each runs inside run_check.
+# The same error repeats every loop, so it is logged once, then at most every 10 minutes.
+_check_errors = {}  # name -> [message, last_logged_ms, suppressed_count]
+
+async def run_check(name, coro):
+    try:
+        await coro
+    except MemoryError:
+        raise  # the main loop resets the device for this
+    except Exception as e:
+        msg = f"{type(e).__name__}: {e}"
+        now_ms = time.ticks_ms()
+        seen = _check_errors.get(name)
+        if seen is None or seen[0] != msg or time.ticks_diff(now_ms, seen[1]) > 600000:
+            extra = f" (repeated {seen[2]}x since last log)" if seen and seen[0] == msg and seen[2] else ""
+            _check_errors[name] = [msg, now_ms, 0]
+            log(f"[ERROR] {name}: {msg}{extra}")
+            sys.print_exception(e)
+        else:
+            seen[2] += 1
           
 async def main():
     print(f"Startup, last reset cause: {machine.reset_cause()}")
     wdt.feed()
-    if rtc_ds: restore_time_from_ds3231()
+    if rtc_ds:
+        try:
+            restore_time_from_ds3231()
+        except Exception as e:
+            log(f"[ERROR] Could not restore time from DS3231: {type(e).__name__}: {e}")
+    log(f"[BOOT] Reset cause: {RESET_CAUSES.get(machine.reset_cause(), machine.reset_cause())}")
+    log_previous_reset()
     np.show_color((255,0,0))
     ip = None
     wlan = network.WLAN(network.STA_IF)
@@ -491,7 +564,8 @@ async def main():
             log(f"[INFO] Connected to Wi-Fi: {ip}")
             print(f"[INFO] Connected to Wi-Fi: {ip}")
             sync_time()
-            await manage_cache(time.localtime(), LAT, LNG, log)
+            # no cache download here: it runs in the main loop, after the door/temp/light checks,
+            # so a slow or stuck download can never delay the first checks after a reset
 
         else:
             log(f"[WARN] Wi-Fi connection failed. Running in offline mode. {wlan.status()}")
@@ -502,44 +576,38 @@ async def main():
         sys.print_exception(e)
 
     time.sleep(5)
-    if DEBUG:
-        try:
-            if rtc_ds: print(f"rtc_ds {rtc_ds.temperature()}")
-            if current_sensor: print(f"current_sensor {current_sensor.get_current_ma()}")
-            if temp_ds: print(f"temp_ds: {temp_ds.read_fahrenheit()}")
-        except Exception as e:
-            log(f"[ERROR] Debug Sensor: {e}")
-            print(f"[ERROR] Debug Sensor: {e}")
-            sys.print_exception(e)
-
     while True:
         np.random_color()
         try:
             wdt.feed()
+            gc.collect()  # once per pass: keeps the heap compact so the page and HTTPS requests find big free blocks
             #await update_status()
             now = time.localtime()
-            sun_data = load_sun_data()
+            sun_data = load_sun_data(log, LAT, LNG, ELEV, SUN_DOWNLOAD)
 
             tasks = [
-                auto_door_check(now, sun_data),
-                auto_temp_check(heat),
-                auto_light_check(now, light,sun_data)
+                run_check("auto_door_check", auto_door_check(now, sun_data)),
+                run_check("auto_temp_check", auto_temp_check(heat)),
+                run_check("auto_light_check", auto_light_check(now, light, sun_data))
                 ]
             if ip:
-                tasks.extend([
-                task_time_sync(now),
-                manage_cache(now, LAT, LNG, log),
-                check_serve_health(ip)])
+                tasks.append(run_check("task_time_sync", task_time_sync(now)))
+                if SUN_DOWNLOAD:
+                    tasks.append(run_check("manage_cache", manage_cache(now, LAT, LNG, log, wdt.feed)))
+                tasks.append(run_check("check_serve_health", check_serve_health(ip)))
             
             await asyncio.gather(*tasks)
-            ip = connect_wifi(wlan)
+            new_ip = connect_wifi(wlan)
+            if new_ip != ip:
+                log(f"[INFO] Wi-Fi connected: {new_ip}" if new_ip else "[WARN] Wi-Fi connection lost")
+            ip = new_ip
             await asyncio.sleep(7)
         
 
         except MemoryError:
-            machine.reset()
+            reset_device(f"MemoryError, free mem {gc.mem_free()} bytes")
         except Exception as e:
-            log(f"[ERROR] Unexpected: {e}")
+            log(f"[ERROR] Unexpected: {type(e).__name__}: {e}")
             print(f"[ERROR] Unexpected: {e}")
             sys.print_exception(e)
             await asyncio.sleep(7)

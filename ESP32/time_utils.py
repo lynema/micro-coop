@@ -13,17 +13,32 @@ def is_dst(t):
 
     # Find second Sunday in March
     if month == 3:
-        first_day = (weekday - ((mday - 1) % 7)) % 7
-        second_sunday = 14 - first_day if first_day > 0 else 8
+        first_day = (weekday - ((mday - 1) % 7)) % 7  # weekday of the 1st, Monday = 0
+        second_sunday = 14 - first_day  # was "if first_day > 0 else 8", wrong when the 1st is a Monday
         return mday > second_sunday or (mday == second_sunday and hour >= 2)
 
     # Find first Sunday in November
     if month == 11:
-        first_day = (weekday - ((mday - 1) % 7)) % 7
-        first_sunday = 7 - first_day if first_day > 0 else 1
+        first_day = (weekday - ((mday - 1) % 7)) % 7  # weekday of the 1st, Monday = 0
+        first_sunday = 7 - first_day  # was "if first_day > 0 else 1", wrong when the 1st is a Monday
         return mday < first_sunday or (mday == first_sunday and hour < 2)
 
     return False
+
+def offset_minutes(year, month, day):
+    """US Eastern UTC offset in minutes (-240 or -300) for a calendar date.
+    Taken at noon, so the 2 AM clock change does not matter for sunrise or sunset."""
+    a = (14 - month) // 12
+    y = year + 4800 - a
+    m = month + 12 * a - 3
+    weekday = (day + (153 * m + 2) // 5 + 365 * y + y // 4 - y // 100 + y // 400 - 32045) % 7  # Monday = 0
+    return -240 if is_dst((year, month, day, 12, 0, 0, weekday, 0)) else -300
+
+def clock12(seconds):
+    """Seconds after midnight -> '7:03:20 AM' (the format parse_time reads)."""
+    s = int(seconds) % 86400
+    h = s // 3600
+    return f"{h % 12 or 12}:{(s % 3600) // 60:02d}:{s % 60:02d} {'AM' if h < 12 else 'PM'}"
 
 def get_est_offset():
     """Returns the offset in seconds for Eastern Time (ET) accounting for DST."""
@@ -48,7 +63,7 @@ def parse_time(time_str):
     return total_seconds
 
   except (ValueError, IndexError) as e:
-    log(f"parsing {time_str} {e}")
+    print(f"parsing {time_str} {e}")  # was log(), which isn't defined in this module
     return None
 
 def today_times(sun_data):
