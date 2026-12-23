@@ -1,13 +1,14 @@
 """Run on a PC from the ESP32 folder:  python3 status_test.py   or   micropython status_test.py
 
 Checks the door/light/heat status cards. The most important tests compare the status code with the
-code that really drives the hardware: door.auto_check for the door, and the original light formula
-for the light (main.auto_light_check now takes its windows from status.light_windows).
+code that really drives the hardware (door.auto_check for the door; for the light, the minimum-light
+and door-open rules in status.day_spans / light_decision, which main.auto_light_check uses), over a
+full year of real sun times.
 """
 import json
 import unittest
 import status as st
-from door import auto_check
+from door import auto_check, open_start_sec, close_start_sec
 from time_utils import parse_time
 
 C2O, O2C = 7 * 3600, 22 * 3600 + 30 * 60          # the failsafe times in main.py
@@ -16,16 +17,6 @@ HOUR = 3600
 
 def padding(sunset):                                 # main.get_sunset_padding_time
     return (O2C - sunset) * .33 if sunset < O2C else 0
-
-
-def old_light_is_on(now, sunrise, sunset, desired, pad):
-    """The light rule exactly as main.auto_light_check had it written inline before."""
-    actual = sunset - sunrise
-    if actual >= desired:
-        return False
-    extension = (desired - actual) // 2
-    return ((sunrise - extension <= now < sunrise + 300) or
-            (sunset - 300 <= now < sunset + extension + pad))
 
 
 def hms(h, m=0, s=0):
@@ -144,76 +135,183 @@ class DoorTests(unittest.TestCase):
         self.assertTrue(st.door_next(hms(12), None, None, True, C2O, O2C, padding) is None)
 
 
-class LightTests(unittest.TestCase):
-    def test_windows_match_the_original_inline_rule(self):
-        # status.light_windows replaced the formula inside main.auto_light_check: same decisions everywhere
+def year_of_days(step=3):
+    """(sunrise, sunset) for days of 2026 from the real-data fixture, or [] when it is not there."""
+    try:
+        with open("../dev/fixtures/sun_nyc_2026.json") as f:
+            days = json.load(f)["days"]
+    except OSError:
+        return []                                       # the fixtures are not on the board
+    keys = sorted(days)
+    return [(parse_time(days[k]["sunrise"]), parse_time(days[k]["sunset"])) for k in keys[::step]]
+
+
+def spans_for(day, desired=50400, failsafe=True):
+    return st.day_spans(day, desired, failsafe, C2O, O2C, padding)
+
+
+class LightWindowTests(unittest.TestCase):
+    """The minimum-light rule: natural daylight plus the lamp is at least `desired`, split evenly."""
+
+    def test_the_minimum_is_met_every_day_of_a_real_year(self):
+        for desired in (36000, 37800, 50400):
+            for sunrise, sunset in year_of_days(1):
+                w = st.light_windows(sunrise, sunset, desired)
+                if w is None:
+                    self.assertTrue(sunset - sunrise >= desired)
+                    continue
+                total = w[1][1] - w[0][0]               # first lamp second to last lamp second, daylight included
+                self.assertTrue(desired <= total <= desired + 1, (sunrise, sunset, desired, total))
+
+    def test_the_lamp_is_split_evenly_before_sunrise_and_after_sunset(self):
+        for desired in (36000, 37800, 50400):
+            for sunrise, sunset in year_of_days(1):
+                w = st.light_windows(sunrise, sunset, desired)
+                if w is not None:
+                    before, after = sunrise - w[0][0], w[1][1] - sunset
+                    self.assertTrue(abs(before - after) <= 1, (before, after))
+
+    def test_long_days_need_no_lamp_for_the_minimum(self):
+        self.assertTrue(st.light_windows(*SUMMER, 50400) is None)
+        self.assertTrue(st.light_windows(hms(7), hms(17, 30), hms(10, 30)) is None)    # exactly 10:30 of daylight
+
+    def test_a_december_day(self):
+        (a, b), (c, d) = st.light_windows(DEC_TODAY[0], DEC_TODAY[1], 37800)
+        self.assertEqual((st.short_clock(a), st.short_clock(b)), ("6:31 AM", "7:08 AM"))
+        self.assertEqual((st.short_clock(c), st.short_clock(d)), ("4:24 PM", "5:01 PM"))
+        self.assertTrue(37800 <= d - a <= 37801)        # 10:30 of light from 6:31 to 5:01 (the extension rounds up)
+
+
+class DaySpansTests(unittest.TestCase):
+    """The minimum-light windows plus the dark time while the door is open."""
+
+    def test_spans_are_sorted_and_never_overlap(self):
+        for failsafe in (False, True):
+            for day in year_of_days(1):
+                spans = spans_for(day, 37800, failsafe)
+                for (a, b), (c, d) in zip(spans, spans[1:]):
+                    self.assertTrue(a < b < c < d)
+
+    def test_the_light_is_wanted_whenever_the_door_is_scheduled_open_in_the_dark(self):
+        for failsafe in (False, True):
+            for day in year_of_days(2):
+                sunrise, sunset = day
+                spans = spans_for(day, 37800, failsafe)
+                opens = open_start_sec(sunrise, failsafe, C2O)
+                closes = close_start_sec(sunset + padding(sunset), failsafe, O2C)
+                for now in range(0, 86400, 120):
+                    dark = now < sunrise or now >= sunset
+                    if opens <= now < closes and dark:
+                        self.assertTrue(any(a <= now < b for a, b in spans), (failsafe, day, now))
+
+    def test_a_december_day_runs_from_before_the_door_opens_to_after_it_closes(self):
+        spans = spans_for(DEC_TODAY, 37800, True)
+        self.assertEqual([(st.short_clock(a), st.short_clock(b)) for a, b in spans],
+                         [("6:31 AM", "7:08 AM"), ("4:24 PM", "6:38 PM")])   # 6:38 PM: the door closes
+
+    def test_a_summer_day_has_only_the_dark_door_time(self):
+        spans = spans_for(SUMMER, 37800, True)
+        self.assertEqual([(st.short_clock(a), st.short_clock(b)) for a, b in spans],
+                         [("5:15 AM", "5:25 AM"), ("8:31 PM", "9:20 PM")])
+
+    def test_without_failsafe_the_door_follows_the_sun_only(self):
+        spans = spans_for(DEC_TODAY, 37800, False)
+        self.assertEqual(st.short_clock(spans[0][0]), "6:31 AM")    # the minimum-light window starts first
+        self.assertTrue(spans[0][1] > DEC_TODAY[0])
+
+
+class LightDecisionTests(unittest.TestCase):
+    """status.light_decision is what main.auto_light_check does."""
+
+    def test_the_light_is_on_exactly_when_scheduled_or_the_door_is_open_in_the_dark(self):
         checked = 0
-        for sunrise in range(hms(4), hms(8), 1800):
-            for sunset in range(hms(16), hms(21), 1800):
-                for desired in (36000, 50400, 60000):
-                    for pad in (0, 1800, 7000.5):
-                        windows = st.light_windows(sunrise, sunset, desired, pad)
-                        for now in range(0, 86400, 600):
-                            new = windows is not None and any(a <= now < b for a, b in windows)
-                            self.assertEqual(new, old_light_is_on(now, sunrise, sunset, desired, pad),
-                                             (sunrise, sunset, desired, pad, now))
-                            checked += 1
-        self.assertTrue(checked > 100000)
+        for day in year_of_days(9):
+            spans = spans_for(day, 37800, True)
+            for now in range(0, 86400, 900):
+                scheduled = any(a <= now < b for a, b in spans)
+                for door_open_dark in (False, True):
+                    want = scheduled or door_open_dark
+                    for is_on in (False, True):
+                        action, message = st.light_decision(now, is_on, spans, False, door_open_dark)
+                        expected = "on" if (want and not is_on) else ("off" if (is_on and not want) else None)
+                        self.assertEqual(action, expected, (day, now, door_open_dark, is_on))
+                        self.assertEqual(message is None, action is None)
+                        checked += 1
+        self.assertTrue(checked > 10000)
 
-    def test_long_days_need_no_light(self):
-        self.assertTrue(st.light_windows(*SUMMER, 50400, 0) is None)
+    def test_the_door_open_in_the_dark_turns_the_light_on_even_with_nothing_scheduled(self):
+        self.assertEqual(st.light_decision(hms(23), False, [], False, True),
+                         ("on", "Light on: the door is open and it is dark"))
+        self.assertEqual(st.light_decision(hms(23), True, [], True, True), (None, None))
 
-    def test_december_windows(self):
-        (a, b), (c, d) = st.light_windows(DEC_TODAY[0], DEC_TODAY[1], 50400, padding(DEC_TODAY[1]))
-        self.assertEqual((st.short_clock(a), st.short_clock(b)), ("4:46 AM", "7:08 AM"))
-        self.assertEqual((st.short_clock(c), st.short_clock(d)), ("4:24 PM", "8:45 PM"))
+    def test_closing_the_door_ends_it(self):
+        self.assertEqual(st.light_decision(hms(23), True, [], True, False),
+                         ("off", "Light off: its scheduled time is over"))
 
-    def windows(self):
-        return st.light_windows(DEC_TODAY[0], DEC_TODAY[1], 50400, padding(DEC_TODAY[1]))
+    def test_off_by_hand_outside_the_schedule_says_so(self):
+        self.assertEqual(st.light_decision(hms(12), True, spans_for(DEC_TODAY), False, False),
+                         ("off", "Light off: it was switched on by hand outside its scheduled times"))
 
-    def test_next_when_off(self):
-        w, tw = self.windows(), self.windows()
-        self.assertEqual(st.light_next(hms(2), False, w, tw), ("on", w[0][0], 0))
-        self.assertEqual(st.light_next(hms(12), False, w, tw), ("on", w[1][0], 0))
-        self.assertEqual(st.light_next(hms(22), False, w, tw), ("on", tw[0][0], 1))
-        self.assertTrue(st.light_next(hms(22), False, w, None) is None)
+    def test_scheduled_messages_name_the_part_of_the_day_and_the_end(self):
+        spans = spans_for(DEC_TODAY, 37800, True)
+        self.assertEqual(st.light_decision(hms(6, 40), False, spans, False, False),
+                         ("on", "Light on: morning light until 7:08 AM"))
+        self.assertEqual(st.light_decision(hms(17), False, spans, False, False),
+                         ("on", "Light on: evening light until 6:38 PM"))
 
-    def test_next_when_on(self):
-        w = self.windows()
-        self.assertEqual(st.light_next(hms(5), True, w, w), ("off", w[0][1], 0))
-        self.assertEqual(st.light_next(hms(18), True, w, w), ("off", w[1][1], 0))
+    def test_messages_never_show_fractions_of_a_second(self):
+        for pad_day in (DEC_TODAY, DEC_TOMORROW, SUMMER):
+            spans = spans_for(pad_day, 37800, True)
+            for now in range(0, 86400, 600):
+                message = st.light_decision(now, False, spans, False, False)[1]
+                self.assertTrue(message is None or ("." not in message and "seconds" not in message), message)
 
-    def test_light_on_or_off_against_its_window_is_done_at_the_next_check(self):
-        w = self.windows()
-        self.assertEqual(st.light_next(hms(12), True, w, w), ("off", hms(12), 0))    # on by hand at noon
-        self.assertEqual(st.light_next(hms(5), False, w, w), ("on", hms(5), 0))      # off inside a window
-        self.assertEqual(st.light_next(hms(12), True, None, None), ("off", hms(12), 0))
+    def test_an_end_after_midnight_is_shown_as_midnight(self):
+        self.assertEqual(st.light_decision(hms(21), False, [(hms(20), hms(26))], False, False)[1],
+                         "Light on: evening light until 12:00 AM")
 
-    def test_window_edges_are_clamped_to_the_day(self):
-        # a start before midnight and an end after it, as in the real rule near the poles or with a big target
-        w = ((-1800, 1200), (hms(23), hms(25)))
-        self.assertEqual(st.light_next(hms(22), False, w, w), ("on", hms(23), 0))
-        self.assertEqual(st.light_next(hms(23, 30), True, w, w), ("off", 86400, 0))
-        self.assertEqual(st.light_next(hms(22), False, ((-1800, 1200), (hms(23), hms(25))), (((-1800, 1200), (0, 0)))),
-                         ("on", hms(23), 0))
-        self.assertEqual(st.light_next(hms(12), False, None, w), ("on", 0, 1))       # tomorrow's start clamps to 00:00
 
-    def status(self, is_on, now, today=DEC_TODAY, tomorrow=DEC_TOMORROW, desired=50400):
-        return st.light_status(is_on, now, today, tomorrow, desired, padding)
+class LightStatusTests(unittest.TestCase):
+    def status(self, is_on, now, door="close", today=DEC_TODAY, tomorrow=DEC_TOMORROW, desired=37800, failsafe=True):
+        return st.light_status(is_on, now, today, tomorrow, desired, door, failsafe, C2O, O2C, padding)
 
-    def test_status_texts(self):
-        self.assertEqual(self.status(False, hms(2)), ("OFF", "Turns on at 4:46 AM (in 2h 46m)", ""))
-        self.assertEqual(self.status(True, hms(5)), ("ON", "Turns off at 7:08 AM (in 2h 8m)", "s-amber"))
-        self.assertEqual(self.status(False, hms(22))[1].split(" at ")[0], "Turns on tomorrow")
-        self.assertEqual(self.status(False, hms(17))[1], "Turns on at the next check")
-        self.assertEqual(self.status(True, hms(12))[1], "Turns off at the next check")
+    def test_it_says_when_the_light_comes_on_and_goes_off(self):
+        self.assertEqual(self.status(False, hms(3)), ("OFF", "Turns on at 6:31 AM (in 3h 31m)", ""))
+        self.assertEqual(self.status(True, hms(18), "open"), ("ON", "Turns off at 6:38 PM (in 38m)", "s-amber"))
 
-    def test_status_when_days_are_long_or_data_is_missing(self):
-        self.assertEqual(self.status(False, hms(12), SUMMER, SUMMER)[1],
-                         "Not needed today or tomorrow: the days are long enough")
-        self.assertEqual(self.status(False, hms(12), None, None)[1], "No sun data: the light stays off")
-        # long today but short tomorrow: tomorrow's first window is the next event
-        self.assertEqual(self.status(False, hms(12), SUMMER, DEC_TOMORROW)[1].split(" at ")[0], "Turns on tomorrow")
+    def test_after_the_door_has_closed_the_next_start_is_tomorrow(self):
+        text, nxt, cls = self.status(False, hms(21), "close")
+        self.assertEqual(nxt.split(" at ")[0], "Turns on tomorrow")
+
+    def test_due_now_wording(self):
+        self.assertEqual(self.status(False, hms(17), "open")[1], "Turns on at the next check")
+        self.assertEqual(self.status(True, hms(12), "close")[1], "Turns off at the next check")
+
+    def test_the_light_follows_the_door_outside_the_planned_times(self):
+        # failsafe off and the door left open at 11 PM: nothing is scheduled but the light must be on
+        self.assertEqual(self.status(False, hms(23), "open", failsafe=False)[1], "Turns on at the next check, the door is open")
+        self.assertEqual(self.status(True, hms(23), "open", failsafe=False)[1], "Stays on while the door is open")
+
+    def test_daylight_with_the_door_open_does_not_need_the_light(self):
+        self.assertTrue("Turns on at" in self.status(False, hms(12), "open")[1])
+        self.assertEqual(self.status(False, hms(12), "open")[0], "OFF")
+
+    def test_a_long_day_still_lights_the_dark_door_time(self):
+        text, nxt, cls = self.status(False, hms(12), "open", today=SUMMER, tomorrow=SUMMER)
+        self.assertEqual(nxt.split(" (")[0], "Turns on at 8:31 PM")
+
+    def test_without_sun_data(self):
+        self.assertEqual(self.status(False, hms(12), today=None, tomorrow=None)[1], "No sun data: the light stays off")
+
+    def test_the_announced_time_is_when_the_decision_really_flips(self):
+        for day in year_of_days(11):
+            spans = spans_for(day, 37800, True)
+            for now in range(0, 86400, 7200):
+                nxt = st.light_next(now, False, spans, spans)
+                if nxt is None or nxt[2] != 0 or nxt[1] <= now:
+                    continue
+                self.assertEqual(st.light_decision(nxt[1], False, spans, False, False)[0], "on")
+                self.assertEqual(st.light_decision(nxt[1] - 1, False, spans, False, False)[0], None)
 
 
 class HeatTests(unittest.TestCase):
@@ -259,7 +357,7 @@ class StyleTests(unittest.TestCase):
         for door_state in ("open", "close", "opening", "closing", "stopped", "openblocked", "closeblocked"):
             used.add(st.door_status(door_state, hms(12), DEC_TODAY, DEC_TOMORROW, True, C2O, O2C, padding)[2])
         for on in (False, True):
-            used.add(st.light_status(on, hms(12), DEC_TODAY, DEC_TOMORROW, 50400, padding)[2])
+            used.add(st.light_status(on, hms(12), DEC_TODAY, DEC_TOMORROW, 50400, "close", True, C2O, O2C, padding)[2])
             used.add(st.heat_status(30.0, 1, on, 20, True)[4])
             used.add(st.heat_status(None, None, on, 20, False)[4])
         used.discard("")
@@ -310,7 +408,7 @@ class BuildTests(unittest.TestCase):
                         c = self.build(now, door_state=door_state, light_on=light_on, today=today, tomorrow=tomorrow)
                         self.assertTrue(c["s_door"] in ("Open", "Closed"))
                         self.assertTrue(c["s_door_next"].startswith(("Opens ", "Closes ", "Will ")), c["s_door_next"])
-                        self.assertTrue(c["s_light_next"].startswith(("Turns ", "Not needed")), c["s_light_next"])
+                        self.assertTrue(c["s_light_next"].startswith(("Turns ", "Stays on", "Not needed")), c["s_light_next"])
                         self.assertTrue("in -" not in c["s_door_next"] + c["s_light_next"])
 
 

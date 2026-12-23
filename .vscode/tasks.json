@@ -17,6 +17,20 @@
       "presentation": { "panel": "shared", "clear": true }
     },
     {
+      "label": "Upload to board (Wi-Fi)",
+      "detail": "Same files as 'Upload to board', sent over Wi-Fi (WebREPL, needs the one-time setup in the README) and then restarts the board. Not while the door is moving.",
+      "type": "shell",
+      "command": "python3 tools/board_wifi.py upload --reset ESP32/main.py ESP32/web_ui.py ESP32/status.py ESP32/sun_data_utils.py ESP32/sun_calc.py ESP32/time_utils.py ESP32/config_check.py ESP32/door.py ESP32/motor_controller.py",
+      "presentation": { "panel": "shared", "clear": true }
+    },
+    {
+      "label": "Backup board (Wi-Fi)",
+      "detail": "Saves the board's files, including config.json (Wi-Fi password), in a dated folder in ../../board-backups/, outside the repo.",
+      "type": "shell",
+      "command": "python3 tools/board_wifi.py backup ../../board-backups/ main.py web_ui.py status.py sun_data_utils.py sun_calc.py time_utils.py config_check.py door.py motor_controller.py relay_controller.py neo_pixel.py temperature_sensor.py ds18x20.py onewire.py ds3231_gen.py current_sensor.py ina219.py favicon.ico config.json motor_config.json last_reset.txt",
+      "presentation": { "panel": "shared", "clear": true }
+    },
+    {
       "label": "Board log (serial)",
       "detail": "Everything the board prints, live, including Python tracebacks. Ctrl+] leaves it. Avoid Ctrl+C and Ctrl+D: they stop and restart the program.",
       "type": "shell",

@@ -1,4 +1,4 @@
-# micro-coop
+`# micro-coop
 Some micropython microcontroller work to automate a chicken coop!
 
 This project started with a T-PicoC3 from Liligo and then evolved into running on a ESP32-S3-DevKitC-1-N8R2 Development Board.  After experiencing WiFi connection troubles with the S3, it moved to the ESP32-C6.  Currently, the ESP32-C6 is my recommendation.
@@ -96,6 +96,10 @@ Upload the code that `main.py` uses: `main.py`, `web_ui.py`, `status.py`, `sun_d
 - **Upload everything (first time)** adds the drivers and the favicon.
 - **Board log (serial)** shows everything the board prints, live, including Python tracebacks that never reach the web page's Logs card. Ctrl+] leaves it. Avoid Ctrl+C and Ctrl+D there: they stop and restart the program.
 - **Reset board**, **Run tests (PC)** and **Web page demo (browser)** do what they say.
+
+**WebREPL (files over Wi-Fi).** `main.py` starts WebREPL on port 8266 when the board has a `webrepl_cfg.py`; without it WebREPL stays off and the log says so. Set it up once over USB: in `mpremote repl`, run `with open('webrepl_cfg.py','w') as f: f.write("PASS = 'yourpass'\n")` (4 to 9 characters), then reset. The file must be closed (`with`), or it stays empty. Never put that file in the repo. Traffic is not encrypted, so keep the board on a network you trust.
+
+Then the **Upload to board (Wi-Fi)** and **Backup board (Wi-Fi)** tasks work without USB (`tools/board_wifi.py`; it asks for the password, or reads `WEBREPL_PASSWORD`). Backups go to a dated folder in `../../board-backups/`, outside the repo, because `config.json` holds the Wi-Fi password. Any USB `mpremote` command stops the program (and WebREPL) until the board is reset.
 
 Copy `config.json` and `motor_config.json` to the board once, by hand (`mpremote cp config.json :`). The tasks never copy them. After that the board owns `motor_config.json`: it is rewritten whenever you change a setting on the web page, so copying the repo's copy over it would undo those changes.
 

@@ -1,9 +1,9 @@
 """What the door, light and heat are doing now and what they will do next (top of the web page).
 
 Pure functions, no hardware imports, so they run on a PC (see status_test.py). They follow the rules
-that drive the hardware: door.auto_check (through open_start_sec / close_start_sec), light_windows
-(which main.auto_light_check uses too, so the page and the relay cannot disagree) and the heat
-thresholds in main.auto_temp_check.
+that drive the hardware: door.auto_check (through open_start_sec / close_start_sec), the light rules
+day_spans and light_decision (which main.auto_light_check uses too, so the page and the relay cannot
+disagree) and the heat thresholds in main.auto_temp_check.
 
 "today" and "tomorrow" are (sunrise_sec, sunset_sec) tuples, or None when there is no sun data.
 """
@@ -114,45 +114,112 @@ def door_status(door_state, now_sec, today, tomorrow, failsafe, max_closed_to_op
 
 
 # --- light -----------------------------------------------------------------------------------
+# Two rules decide when the light is on:
+#   1. A minimum amount of light a day (the "sun_seconds" setting): natural daylight plus the lamp,
+#      with the lamp's share split evenly between before sunrise and after sunset.
+#   2. Whenever the door is open (not shut) and it is dark: the chickens must not be in the dark
+#      with the door open. The door opens up to 10 minutes before sunrise (earlier with failsafe)
+#      and closes some time after sunset, so this can add light beyond the minimum.
 
-def light_windows(sunrise, sunset, desired, padding):
-    """The two spans of the day when the light is on, ((start, end), (start, end)) in seconds, or
-    None when the natural daylight already reaches `desired` (the light stays off all day)."""
+DOOR_NOT_SHUT = ("open", "opening", "closing", "openblocked", "closeblocked")
+
+
+def light_windows(sunrise, sunset, desired):
+    """The lamp's share of the minimum-light rule: ((start, end), (start, end)) in seconds, or None
+    when the natural daylight already reaches `desired`. The missing time is split evenly: half before
+    sunrise, half after sunset, so natural daylight plus lamp is `desired` (rounded up to a second)."""
     actual = sunset - sunrise
     if actual >= desired:
         return None
-    extension = (desired - actual) // 2
-    return (sunrise - extension, sunrise + 300), (sunset - 300, sunset + extension + padding)
+    extension = (desired - actual + 1) // 2
+    return (sunrise - extension, sunrise + 300), (sunset - 300, sunset + extension)
 
 
-def light_next(now_sec, is_on, today_w, tomorrow_w):
+def day_spans(day, desired, failsafe, max_closed_to_open, max_open_to_closed, padding_fn):
+    """Every span of the day when the light is wanted: the minimum-light windows, plus the dark time
+    while the door is scheduled to be open (from the door's open time to sunrise, and from sunset to
+    the door's close time). Sorted, with overlapping spans merged. `day` is (sunrise, sunset)."""
+    sunrise, sunset = day
+    spans = []
+    windows = light_windows(sunrise, sunset, desired)
+    if windows:
+        spans.extend(windows)
+    door_opens = open_start_sec(sunrise, failsafe, max_closed_to_open)
+    door_closes = close_start_sec(sunset + padding_fn(sunset), failsafe, max_open_to_closed)
+    if door_opens < sunrise:
+        spans.append((door_opens, sunrise))
+    if door_closes > sunset:
+        spans.append((sunset, door_closes))
+    spans.sort()
+    merged = []
+    for start, end in spans:
+        if merged and start <= merged[-1][1]:
+            if end > merged[-1][1]:
+                merged[-1] = (merged[-1][0], end)
+        else:
+            merged.append((start, end))
+    return merged
+
+
+def light_decision(now_sec, is_on, spans, auto_on, door_open_dark):
+    """What the light check should do right now: (action, log_message).
+    spans comes from day_spans (None or empty when there is no light needed); door_open_dark is True
+    when the door is not shut and it is dark right now. auto_on says whether the light check itself
+    switched the light on (not someone by hand), so the log can say why it is switching it off.
+    action is "on", "off" or None (nothing to do, message None)."""
+    current = None
+    for start, end in (spans or ()):
+        if start <= now_sec < end:
+            current = (start, end)
+    if current is not None or door_open_dark:
+        if is_on:
+            return None, None
+        if current is not None:
+            part = "morning" if now_sec < 12 * 3600 else "evening"
+            return "on", "Light on: " + part + " light until " + short_clock(min(current[1], DAY))
+        return "on", "Light on: the door is open and it is dark"
+    if not is_on:
+        return None, None
+    if auto_on:
+        return "off", "Light off: its scheduled time is over"
+    return "off", "Light off: it was switched on by hand outside its scheduled times"
+
+
+def light_next(now_sec, is_on, today_spans, tomorrow_spans):
     """The next light change: ('on' or 'off', second_of_day, day_offset), or None if the light will not
     be needed today or tomorrow. A second_of_day at or before now means the next check does it."""
     if is_on:
-        for start, end in (today_w or ()):
+        for start, end in (today_spans or ()):
             if start <= now_sec < end:
                 return ("off", min(end, DAY), 0)
-        return ("off", now_sec, 0)                       # on, but outside the windows: switched off next check
-    for start, end in (today_w or ()):
+        return ("off", now_sec, 0)                       # on, but outside its spans: switched off next check
+    for start, end in (today_spans or ()):
         if start <= now_sec < end:
-            return ("on", now_sec, 0)                    # off, but inside a window: switched on next check
+            return ("on", now_sec, 0)                    # off, but inside a span: switched on next check
         if start > now_sec:
             return ("on", start, 0)
-    if tomorrow_w:
-        return ("on", max(tomorrow_w[0][0], 0), 1)
+    if tomorrow_spans:
+        return ("on", max(tomorrow_spans[0][0], 0), 1)
     return None
 
 
-def light_status(is_on, now_sec, today, tomorrow, desired, padding_fn):
+def light_status(is_on, now_sec, today, tomorrow, desired, door_state, failsafe, max_closed_to_open,
+                 max_open_to_closed, padding_fn):
     """(state_text, next_text, css_class)"""
-    def windows(day):
-        return None if day is None else light_windows(day[0], day[1], desired, padding_fn(day[1]))
-    today_w, tomorrow_w = windows(today), windows(tomorrow)
+    def spans(day):
+        return None if day is None else day_spans(day, desired, failsafe, max_closed_to_open,
+                                                  max_open_to_closed, padding_fn)
     state = "ON" if is_on else "OFF"
     cls = "s-amber" if is_on else ""
     if today is None:
         return state, "No sun data: the light stays off", cls
-    nxt = light_next(now_sec, is_on, today_w, tomorrow_w)
+    today_spans, tomorrow_spans = spans(today), spans(tomorrow)
+    door_open_dark = door_state in DOOR_NOT_SHUT and (now_sec < today[0] or now_sec >= today[1])
+    in_span = any(start <= now_sec < end for start, end in today_spans)
+    if door_open_dark and not in_span:
+        # the door is open in the dark outside the planned times: the light follows the door
+        return state, ("Stays on while the door is open" if is_on else "Turns on at the next check, the door is open"), cls
+    nxt = light_next(now_sec, is_on, today_spans, tomorrow_spans)
     if nxt is None:
         return state, "Not needed today or tomorrow: the days are long enough", cls
     verb = "Turns on " if nxt[0] == "on" else "Turns off "
@@ -192,7 +259,8 @@ def build(now_sec, door_state, light_on, heat_on, temp_f, temp_age_s, has_temp_s
     door_tomorrow = tomorrow if tomorrow is not None else door_fallback
     d = door_status(door_state, now_sec, door_today, door_tomorrow, failsafe,
                     max_closed_to_open, max_open_to_closed, padding_fn)
-    l = light_status(light_on, now_sec, today, tomorrow, desired_daylight, padding_fn)
+    l = light_status(light_on, now_sec, today, tomorrow, desired_daylight, door_state, failsafe,
+                     max_closed_to_open, max_open_to_closed, padding_fn)
     h = heat_status(temp_f, temp_age_s, heat_on, toggle_temp, has_temp_sensor)
     return {
         "s_door": d[0], "s_door_next": d[1], "s_door_cls": d[2],

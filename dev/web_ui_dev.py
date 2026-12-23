@@ -106,14 +106,19 @@ class DevHandlers:
             log(f"[INFO] Sending {name}")
             if name != "stop":
                 S["door"] = name
+        elif name == "toggle_door":
+            S["door"] = "close" if S["door"] in ("open", "opening", "openblocked") else "open"
+            log(f"[INFO] Sending {S['door']}, door card clicked (fake)")
         elif name == "sync":
             log("[INFO] Time synced successfully (fake)")
         elif name == "failsafe":
             S["failsafe"] = not S["failsafe"]
         elif name == "toggle_heat":
             S["heat"] = not S["heat"]
+            log(f"[INFO] Heat {'on, kept on for at least 15 minutes' if S['heat'] else 'off'}, switched by hand (web page)")
         elif name == "toggle_light":
             S["light"] = not S["light"]
+            log(f"[INFO] Light {'on, kept on for at least 15 minutes' if S['light'] else 'off'}, switched by hand (web page)")
         elif name == "reset":
             log("[INFO] machine.reset() would run here (ignored)")
 
