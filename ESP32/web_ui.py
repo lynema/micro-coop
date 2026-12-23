@@ -11,7 +11,7 @@ for testing. main.py supplies a `handlers` object with:
 """
 import json, socket, sys
 
-ACTIONS = ("open", "close", "stop", "sync", "failsafe", "toggle_heat", "toggle_light", "reset")
+ACTIONS = ("open", "close", "stop", "sync", "failsafe", "toggle_heat", "toggle_light", "toggle_door", "reset")
 ROUND_KEYS = ("internal_temperature", "ds_temperature", "out_ds_temperature", "free_memory")
 SETTING_KEYS = ("current_threshold", "move_timeout_open_ms", "move_timeout_close_ms", "heat_toggle_temp", "sun_seconds")
 
@@ -33,20 +33,24 @@ h2{font-size:.75em;text-transform:uppercase;letter-spacing:.08em;color:var(--mut
 .tm{text-align:right;color:var(--mut);line-height:1.25}.tm b{color:var(--fg);font-size:1.25em}
 .sg{display:grid;grid-template-columns:repeat(auto-fit,minmax(215px,1fr));gap:12px;margin-bottom:12px}
 .sg .c{margin:0}
-.s{border-left:5px solid var(--line)}
+.s{border-left:5px solid var(--line);display:flex;flex-direction:column}
+.k{cursor:pointer}
+.hint{color:var(--mut);text-align:center}
+.act{margin-top:auto;padding-top:12px;display:flex;flex-direction:column;gap:8px}
+.row{display:flex;gap:8px}.row button{flex:1}
 .s.s-green{border-left-color:var(--ok)}.s.s-amber{border-left-color:#e0a800}.s.s-orange{border-left-color:#e2603a}.s.s-red{border-left-color:var(--bad)}
 .big{font-size:1.8em;font-weight:700;line-height:1.15;margin:0 0 6px}
 .s p{margin:0}.s small{color:var(--mut)}
-.g{display:grid;grid-template-columns:repeat(auto-fill,minmax(140px,1fr));gap:8px}
 button{font:inherit;padding:10px 8px;border:1px solid var(--line);border-radius:8px;background:var(--card);color:var(--fg);cursor:pointer}
 button:hover{border-color:var(--acc)}
 .p{background:var(--acc);border-color:var(--acc);color:#fff}
 .d{color:var(--bad);border-color:var(--bad)}
 .on{background:var(--ok);border-color:var(--ok);color:#fff}
 .off{background:var(--bad);border-color:var(--bad);color:#fff}
-.f{display:grid;grid-template-columns:repeat(auto-fill,minmax(180px,1fr));gap:10px;margin-bottom:12px}
-label{display:block;font-size:.8em;color:var(--mut)}
-input{width:100%;margin-top:4px;padding:9px;font:inherit;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:var(--fg)}
+.f{display:grid;gap:10px;margin-bottom:12px}
+label{display:flex;align-items:center;justify-content:space-between;gap:14px;color:var(--mut)}
+.f+.p{width:100%}
+input{width:9em;padding:9px;text-align:right;font:inherit;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:var(--fg)}
 dl{display:grid;grid-template-columns:1fr auto;gap:7px 14px;margin:0}
 dt{color:var(--mut)}dt small{display:block;font-size:.8em;opacity:.8}
 dd{margin:0;text-align:right;font-weight:600}
@@ -57,22 +61,17 @@ dd{margin:0;text-align:right;font-weight:600}
 # Form field names and button values are parsed by parse_action/parse_settings; keep them in sync.
 PAGE = """<body><div class="w">
 <div class="top"><h1>Auto Coop Door</h1><div class="tm"><b>{local_time_str}</b><br><small>{date_str}</small></div></div>
-<div class="sg">
-<div class="c s {s_door_cls}"><h2>Door</h2><div class="big">{s_door}</div><p>{s_door_next}</p></div>
-<div class="c s {s_light_cls}"><h2>Light</h2><div class="big">{s_light}</div><p>{s_light_next}</p></div>
-<div class="c s {s_heat_cls}"><h2>Heat</h2><div class="big">{s_heat_temp}</div><p><b>{s_heat}</b>, {s_heat_next}</p><small>{s_heat_age}</small></div>
-</div>
 <form action="/" method="get">
-<div class="c"><h2>Controls</h2><div class="g">
-<button class="p" name="action" value="open">Open</button>
-<button class="p" name="action" value="close">Close</button>
-<button name="action" value="stop">Stop</button>
-<button name="action" value="sync">Sync Time</button>
-<button class="{failsafe_cls}" name="action" value="failsafe">Toggle FAILSAFE from <b>{failsafe}</b></button>
-<button class="{heat_cls}" name="action" value="toggle_heat">Toggle Heat from <b>{heat_status}</b></button>
-<button class="{light_cls}" name="action" value="toggle_light">Toggle Light from <b>{light_status}</b></button>
-<button class="d" name="action" value="reset" onclick="return confirm('Reset the controller?')">Reset()</button>
-</div></div>
+<div class="sg">
+<div class="c s k {s_door_cls}" onclick="if(!event.target.closest('button'))location='/?action=toggle_door'"><h2>Door</h2><div class="big">{s_door}</div><p>{s_door_next}</p>
+<div class="act"><div class="row"><button class="p" name="action" value="open">Open</button><button class="p" name="action" value="close">Close</button><button name="action" value="stop">Stop</button></div>
+<div class="row"><button class="{failsafe_cls}" name="action" value="failsafe">{failsafe_label}</button></div></div></div>
+<div class="c s k {s_light_cls}" onclick="if(!event.target.closest('button'))location='/?action=toggle_light'"><h2>Light</h2><div class="big">{s_light}</div><p>{s_light_next}</p>
+<div class="act"><small class="hint">{light_hint}</small></div></div>
+<div class="c s k {s_heat_cls}" onclick="if(!event.target.closest('button'))location='/?action=toggle_heat'"><h2>Heat</h2><div class="big">{s_heat_temp}</div><p><b>{s_heat}</b>, {s_heat_next}</p><small>{s_heat_age}</small>
+<div class="act"><small class="hint">{heat_hint}</small></div></div>
+</div>
+<div class="c"><h2>System</h2><div class="row"><button name="action" value="sync">Sync Time</button><button class="d" name="action" value="reset" onclick="return confirm('Reset the controller?')">Reset()</button></div></div>
 </form>
 <div class="c"><h2>Logs</h2><div class="l">{log_html}</div></div>
 <div class="c"><h2>Schedule</h2><dl>
@@ -102,7 +101,7 @@ PAGE = """<body><div class="w">
 <label>Current Threshold<input name="current_threshold" type="number" value="{current_threshold}"></label>
 <label>Timeout Open (ms)<input name="move_timeout_open_ms" type="number" value="{move_timeout_open_ms}"></label>
 <label>Timeout Close (ms)<input name="move_timeout_close_ms" type="number" value="{move_timeout_close_ms}"></label>
-<label>Seconds of daylight for light (ms)<input name="sun_seconds" type="number" value="{sun_seconds}"></label>
+<label>Minimum light per day (seconds)<input name="sun_seconds" type="number" value="{sun_seconds}"></label>
 <label>Heat on below this temp<input name="heat_toggle_temp" type="number" value="{heat_toggle_temp}"></label>
 </div><button class="p" type="submit" name="Update Settings" value="1">Update Settings</button></div>
 </form>
@@ -129,11 +128,14 @@ def render_page(state):
 
     state needs one key for every {placeholder} in PAGE, except the derived ones built here:
     padding_str and close_time_str (from padding_seconds and close_seconds) and the
-    failsafe_cls, heat_cls and light_cls button classes (from failsafe, heat_status, light_status).
+    failsafe_cls and failsafe_label (from failsafe) and the light_hint and heat_hint texts (from
+    light_status and heat_status).
     """
     state["failsafe_cls"] = "on" if state["failsafe"] else "off"
-    state["heat_cls"] = "on" if state["heat_status"] == "ON" else "off"
-    state["light_cls"] = "on" if state["light_status"] == "ON" else "off"
+    # each toggle button says what is now and what pressing it does
+    state["failsafe_label"] = "Failsafe ON: switch off" if state["failsafe"] else "Failsafe OFF: switch on"
+    state["heat_hint"] = "Click to switch off" if state["heat_status"] == "ON" else "Click to switch on"
+    state["light_hint"] = "Click to switch off" if state["light_status"] == "ON" else "Click to switch on"
     # None means no sun data for today
     state["padding_str"] = "+" + fmt_ms(state["padding_seconds"]) if state["padding_seconds"] is not None else "N/A"
     state["close_time_str"] = fmt_clock(state["close_seconds"]) if state["close_seconds"] is not None else "N/A"

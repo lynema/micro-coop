@@ -39,7 +39,7 @@ class FormatTests(unittest.TestCase):
     def test_sunset_rows_rendered(self):
         names = set(part.split("}")[0] for part in web_ui.PAGE.split("{")[1:])
         state = {n: "x" for n in names}
-        state.update(sunset_str="4:35:00 PM", padding_seconds=1782.4, close_seconds=16 * 3600 + 35 * 60 + 1782 + 600)
+        state.update(failsafe=False, heat_status="OFF", light_status="OFF", sunset_str="4:35:00 PM", padding_seconds=1782.4, close_seconds=16 * 3600 + 35 * 60 + 1782 + 600)
         html = web_ui.render_page(state)
         self.assertIn("+29m 42s", html)  # padding_str carries its own +
         self.assertIn("5:14:42 PM", html)  # 4:35:00 + 29:42 + 10:00
@@ -111,7 +111,13 @@ class HandleRequestTests(unittest.TestCase):
         for key in web_ui.SETTING_KEYS:
             self.assertIn(f'name="{key}"', web_ui.PAGE)
         for name in web_ui.ACTIONS:
+            if name in ("toggle_door", "toggle_light", "toggle_heat"):
+                continue  # no button of their own: a click on the card sends them
             self.assertIn(f'name="action" value="{name}"', web_ui.PAGE)
+        # clicking a status card (not one of its buttons) runs the same toggle
+        for name in ("toggle_door", "toggle_light", "toggle_heat"):
+            self.assertIn(f"location='/?action={name}'", web_ui.PAGE)
+        self.assertEqual(web_ui.parse_action("GET /?action=toggle_door HTTP/1.1"), "toggle_door")
         self.assertIn('name="Update Settings"', web_ui.PAGE)
 
 
@@ -120,15 +126,15 @@ class RenderTests(unittest.TestCase):
         # no `re.findall` on MicroPython, so pull names out by hand
         names = set(part.split("}")[0] for part in web_ui.PAGE.split("{")[1:])
         state = {n: n.upper() for n in names}
-        state.update(padding_seconds=60, close_seconds=0)  # derived fields are built by render_page
+        state.update(failsafe=False, heat_status="OFF", light_status="OFF", padding_seconds=60, close_seconds=0)  # derived fields are built by render_page
         html = web_ui.render_page(state)
-        for n in names - {"padding_str", "close_time_str", "failsafe_cls", "heat_cls", "light_cls"}:
+        for n in names - {"padding_str", "close_time_str", "failsafe_cls", "failsafe_label", "heat_hint", "light_hint"}:
             self.assertIn(n.upper(), html)
 
     def test_floats_rounded_and_none_kept(self):
         names = set(part.split("}")[0] for part in web_ui.PAGE.split("{")[1:])
         state = {n: "x" for n in names}
-        state.update(internal_temperature=98.59999999999999, ds_temperature=None, free_memory=101.46484375,
+        state.update(failsafe=False, heat_status="OFF", light_status="OFF", internal_temperature=98.59999999999999, ds_temperature=None, free_memory=101.46484375,
                      padding_seconds=60, close_seconds=0)
         html = web_ui.render_page(state)
         self.assertIn("98.6F", html)
@@ -138,7 +144,7 @@ class RenderTests(unittest.TestCase):
     def _state(self, **over):
         names = set(part.split("}")[0] for part in web_ui.PAGE.split("{")[1:])
         state = {n: "x" for n in names}
-        state.update(padding_seconds=60, close_seconds=0)
+        state.update(failsafe=False, heat_status="OFF", light_status="OFF", padding_seconds=60, close_seconds=0)
         state.update(over)
         return state
 
@@ -150,9 +156,27 @@ class RenderTests(unittest.TestCase):
     def test_toggle_classes_follow_state(self):
         on = web_ui.render_page(self._state(failsafe=True, heat_status="ON", light_status="ON"))
         off = web_ui.render_page(self._state(failsafe=False, heat_status="OFF", light_status="OFF"))
-        for value in ("failsafe", "toggle_heat", "toggle_light"):
-            self.assertIn(f'<button class="on" name="action" value="{value}"', on)
-            self.assertIn(f'<button class="off" name="action" value="{value}"', off)
+        self.assertIn('<button class="on" name="action" value="failsafe"', on)
+        self.assertIn('<button class="off" name="action" value="failsafe"', off)
+
+    def test_each_card_holds_its_own_buttons(self):
+        html = web_ui.render_page(self._state(failsafe=True, heat_status="ON", light_status="OFF"))
+        door, light, heat, system, settings = (html.index("<h2>Door</h2>"), html.index("<h2>Light</h2>"),
+                                               html.index("<h2>Heat</h2>"), html.index("<h2>System</h2>"),
+                                               html.index("<h2>Settings</h2>"))
+        parts = {
+            "door": html[door:light], "light": html[light:heat], "heat": html[heat:system], "system": html[system:settings],
+        }
+        for value in ("open", "close", "stop", "failsafe"):
+            self.assertIn(f'value="{value}"', parts["door"])
+        # light and heat have no button: the whole card is the toggle
+        self.assertTrue("<button" not in parts["light"] and "<button" not in parts["heat"])
+        self.assertIn('value="sync"', parts["system"])
+        self.assertIn('value="reset"', parts["system"])
+        self.assertTrue("Toggle" not in html and "from ON" not in html)
+        self.assertIn("Failsafe ON: switch off", parts["door"])
+        self.assertIn("Click to switch on", parts["light"])
+        self.assertIn("Click to switch off", parts["heat"])
 
     def test_settings_form_is_last_and_separate(self):
         html = web_ui.render_page(self._state())
@@ -164,15 +188,20 @@ class RenderTests(unittest.TestCase):
         self.assertIn('name="current_threshold"', second)
         self.assertTrue('name="action"' not in second)
 
+    def test_the_light_setting_is_labelled_in_seconds_not_milliseconds(self):
+        label = web_ui.PAGE[web_ui.PAGE.index('name="sun_seconds"') - 120:web_ui.PAGE.index('name="sun_seconds"')]
+        self.assertTrue("Minimum light per day (seconds)" in label, label)
+        self.assertTrue("(ms)" not in label, label)
+
     def test_status_cards_come_first(self):
         names = set(part.split("}")[0] for part in web_ui.PAGE.split("{")[1:])
         state = {n: "x" for n in names}
-        state.update(padding_seconds=60, close_seconds=0, s_door="Open", s_door_next="Closes at 6:42 PM (in 1h 14m)",
+        state.update(failsafe=False, heat_status="OFF", light_status="OFF", padding_seconds=60, close_seconds=0, s_door="Open", s_door_next="Closes at 6:42 PM (in 1h 14m)",
                      s_light="OFF", s_light_next="Turns on at 4:24 PM (in 3h 10m)", s_heat_temp="33.3°F",
                      s_heat="Heat OFF", s_heat_next="turns on below 20°F", s_heat_age="read 4s ago")
         html = web_ui.render_page(state)
         door, light, heat, controls = (html.index("<h2>Door</h2>"), html.index("<h2>Light</h2>"),
-                                       html.index("<h2>Heat</h2>"), html.index("<h2>Controls</h2>"))
+                                       html.index("<h2>Heat</h2>"), html.index("<h2>System</h2>"))
         self.assertTrue(door < light < heat < controls)
         for text in ("Closes at 6:42 PM (in 1h 14m)", "Turns on at 4:24 PM (in 3h 10m)", "33.3°F",
                      "turns on below 20°F", "read 4s ago"):

@@ -357,6 +357,10 @@ def build_page_state():
         "recent_action_flag": recent_action_flag,
     }
     state.update(cards)
+    for key, since in (("s_light_next", hand_light_ms), ("s_heat_next", hand_heat_ms)):
+        left = hand_hold_left_s(since)
+        if left:
+            state[key] = f"Switched by hand, kept for {(left + 59) // 60} more min"
     return state
 
 # Read the favicon once at startup. It is cosmetic, so a missing file must not stop the controller.
@@ -378,18 +382,29 @@ class WebHandlers:
         return {"door": motor_controller.door_state, "current_mv": current_sensor.get_current_ma()}
 
     def action(self, name):
-        global FAILSAFE
+        global FAILSAFE, light_auto_on, hand_light_ms, hand_heat_ms
         if name in ("open", "close", "stop"):
             log(f"[INFO] Sending {name}")
             send_uart(name)
+        elif name == "toggle_door":
+            # a click on the door card: close it when it is open or opening, otherwise open it
+            direction = "close" if motor_controller.door_state in ("open", "opening", "openblocked") else "open"
+            log(f"[INFO] Sending {direction}, door card clicked (web page)")
+            send_uart(direction)
         elif name == "sync":
             sync_time()
         elif name == "failsafe":
             FAILSAFE = not FAILSAFE
+            log(f"[INFO] Failsafe {'on' if FAILSAFE else 'off'}, switched by hand (web page)")
         elif name == "toggle_heat":
             heat.toggle()
+            hand_heat_ms = time.ticks_ms() if heat.is_on() else None  # only "on" is held; off lets the check decide
+            log(f"[INFO] Heat {'on, kept on for at least 15 minutes' if heat.is_on() else 'off'}, switched by hand (web page)")
         elif name == "toggle_light":
             light.toggle()
+            hand_light_ms = time.ticks_ms() if light.is_on() else None  # only "on" is held
+            light_auto_on = False  # whoever switched it, it is no longer the schedule's doing
+            log(f"[INFO] Light {'on, kept on for at least 15 minutes' if light.is_on() else 'off'}, switched by hand (web page)")
         elif name == "reset":
             reset_device("reset button on the web page")
 
@@ -456,6 +471,17 @@ async def auto_door_check(now, sun_data):
             send_uart(desired_door_state[0])
             log(desired_door_state[1])
         
+HAND_HOLD_MS = 15 * 60 * 1000  # a light or heat switched ON on the web page stays on at least this long
+hand_light_ms = None  # when each was last switched by hand (None: never)
+hand_heat_ms = None
+
+def hand_hold_left_s(since_ms):
+    """Seconds of the hand hold still to run (0 when it is over or was never set)."""
+    if since_ms is None:
+        return 0
+    left = HAND_HOLD_MS - time.ticks_diff(time.ticks_ms(), since_ms)
+    return left // 1000 if left > 0 else 0
+
 last_temp_f = None   # last good outdoor reading and when it was taken; the web page shows these
 last_temp_ms = None  # instead of reading the sensor itself, so the page never touches the 1-Wire bus
 
@@ -468,6 +494,8 @@ async def auto_temp_check(temp_relay):
             log(f"[WARN] Temp read returned None (heat relay on: {temp_relay.is_on()})")
             return
         last_temp_f, last_temp_ms = current_temp, time.ticks_ms()
+        if hand_hold_left_s(hand_heat_ms):
+            return  # switched by hand: the reading is kept for the page, the relay is left alone
         #turn this back off if the temp is a few degrees over the toggle temp
         if temp_relay.is_on() and motor_config["heat_toggle_temp"] + 5 < current_temp:
             temp_relay.off()
@@ -475,7 +503,12 @@ async def auto_temp_check(temp_relay):
             temp_relay.on()
             
     
+light_auto_on = False  # True while the light is on because this check switched it on, not someone by hand
+
 async def auto_light_check(now, light_relay, sun_data):
+    global light_auto_on
+    if hand_hold_left_s(hand_light_ms):
+        return  # switched by hand: left as set until the hold is over
     now_seconds = now[3]*3600 + now[4]*60 + now[5]
     sunrise_sec, sunset_sec = sun_times_or_log(now, sun_data)
     if sunrise_sec is None:
@@ -484,28 +517,21 @@ async def auto_light_check(now, light_relay, sun_data):
             light_relay.off()
             log("[INFO] Turning light off (no sun data)")
         return
-    # the same windows the status card on the web page shows (status.light_windows)
-    windows = status.light_windows(sunrise_sec, sunset_sec, motor_config["sun_seconds"],
-                                   get_sunset_padding_time(sunset_sec))
-    if windows is None:
-        # Enough natural light for the day, make sure relay is off
-        if light_relay.is_on():
-            light_relay.off()
-        return
-    (light_on_start_sunrise, light_on_end_sunrise), (light_on_start_sunset, light_on_end_sunset) = windows
-
-    if (light_on_start_sunrise <= now_seconds < light_on_end_sunrise):
-        if not light_relay.is_on():
-            log(f"[INFO] Turning light on for sunrise supplement for {light_on_end_sunrise-now_seconds} seconds")
-            light_relay.on()
-    elif (light_on_start_sunset <= now_seconds < light_on_end_sunset):
-        if not light_relay.is_on():
-            log(f"[INFO] Turning light on for sunset supplement for {light_on_end_sunset-now_seconds} seconds")
-            light_relay.on()
-    else:
-        if light_relay.is_on():
-            light_relay.off()
-            log(f"[INFO] Turning light off")
+    # the same spans and decisions the status card on the web page uses (status.py): the minimum light
+    # per day, split evenly around the day, plus the dark time while the door is open
+    spans = status.day_spans((sunrise_sec, sunset_sec), motor_config["sun_seconds"], FAILSAFE,
+                             FAILSAFE_CLOSED_TO_OPEN, FAILSAFE_OPEN_TO_CLOSED, get_sunset_padding_time)
+    door_open_dark = (motor_controller.door_state in status.DOOR_NOT_SHUT
+                      and (now_seconds < sunrise_sec or now_seconds >= sunset_sec))
+    action, message = status.light_decision(now_seconds, light_relay.is_on(), spans, light_auto_on, door_open_dark)
+    if action == "on":
+        light_relay.on()
+        light_auto_on = True
+    elif action == "off":
+        light_relay.off()
+        light_auto_on = False
+    if message:
+        log("[INFO] " + message)
         
 RESET_CAUSES = {1: "power-on", 2: "hard reset", 3: "watchdog", 4: "deep sleep wake", 5: "soft reset"}
 NTP_RETRY_MS = 10 * 60 * 1000
