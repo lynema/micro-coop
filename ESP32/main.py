@@ -272,6 +272,25 @@ def send_uart(line, retry_count=0, log_response=True):
                 break
 
 # --- NETWORK ---
+WEBREPL_STARTED = False
+
+def start_webrepl():
+    """Upload and download files over Wi-Fi (WebREPL, port 8266). The password comes from webrepl_cfg.py,
+    which lives only on the board (made with import webrepl_setup); without it WebREPL stays off."""
+    global WEBREPL_STARTED
+    if WEBREPL_STARTED:
+        return
+    WEBREPL_STARTED = True  # one try per boot: a missing setup would only fail again
+    try:
+        import webrepl_cfg  # noqa: F401  (just checking it exists; webrepl reads the password itself)
+        import webrepl
+        webrepl.start()
+        log("[INFO] WebREPL started on port 8266")
+    except ImportError as e:
+        log(f"[INFO] WebREPL is off (not set up on this board): {e}")
+    except Exception as e:
+        log(f"[ERROR] WebREPL did not start: {e}")
+
 def connect_wifi(wifi):
     global HTML_SERVER_RUNNING
     if not wifi.isconnected():
@@ -290,6 +309,8 @@ def connect_wifi(wifi):
         _thread.start_new_thread(web_ui.serve, (web_handlers, log))
         HTML_SERVER_RUNNING = True
         log(f"[INFO] Web UI starting at http://{wifi.ifconfig()[0]}")
+    if wifi.isconnected():
+        start_webrepl()
     return wifi.ifconfig()[0] if wifi.isconnected() else None
 
 
